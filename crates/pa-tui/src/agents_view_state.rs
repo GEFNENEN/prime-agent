@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(summary["thinkingLevel"], json!("high"));
         assert_eq!(
             crate::agents_view_forest::session_model(&summary),
-            "mock-1:high"
+            "battery / mock-1:high"
         );
         let bare = vec![json!({ "id": "s3", "path": "/x/s3.jsonl", "messageCount": 3 })];
         let records = reconcile_unified_sessions(&[], &bare, None);
