@@ -36,7 +36,7 @@ impl AgentSessionEngine {
             return Vec::new();
         }
         let auth = pa_core::auth::AuthStorage::create(&self.config.agent_dir);
-        let registry =
+        let mut registry =
             pa_core::models::ModelRegistry::create(auth, self.config.agent_dir.join("models.json"));
         let available: Vec<pa_types::ai::Model> =
             registry.get_available().into_iter().cloned().collect();
