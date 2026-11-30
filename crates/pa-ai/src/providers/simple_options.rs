@@ -395,7 +395,6 @@ mod tests {
         // max asks 65_536; the 50_000 ceiling binds it to 50_000 - 1_024.
         assert_eq!(sent[5], 48_976);
     }
-    }
 
     #[test]
     fn a_per_request_max_tokens_wins_over_the_model_value_and_the_ceiling() {
