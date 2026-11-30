@@ -483,7 +483,10 @@ mod tests {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .expect("powershell.exe runs");
-            assert!(read_back.status.success(), "Get-Clipboard fails: {read_back:?}");
+            assert!(
+                read_back.status.success(),
+                "Get-Clipboard fails: {read_back:?}"
+            );
             let got = String::from_utf8(read_back.stdout).expect("utf8 output");
             assert_eq!(got, text, "the copy must round-trip without mojibake");
         }

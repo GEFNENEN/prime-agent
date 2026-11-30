@@ -52,9 +52,7 @@ impl StopHook {
         }
         Some(StopHook {
             command: command.to_string(),
-            timeout_ms: settings
-                .timeout_ms
-                .unwrap_or(DEFAULT_STOP_HOOK_TIMEOUT_MS),
+            timeout_ms: settings.timeout_ms.unwrap_or(DEFAULT_STOP_HOOK_TIMEOUT_MS),
             transcripts_dir: agent_dir.join("stop-hook"),
         })
     }
@@ -352,16 +350,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(StopHook::from_settings(None, dir.path()).is_none());
         assert!(StopHook::from_settings(Some(&StopHookSettings::default()), dir.path()).is_none());
-        assert!(
-            StopHook::from_settings(
-                Some(&StopHookSettings {
-                    command: Some("   ".to_string()),
-                    timeout_ms: None,
-                }),
-                dir.path(),
-            )
-            .is_none()
-        );
+        assert!(StopHook::from_settings(
+            Some(&StopHookSettings {
+                command: Some("   ".to_string()),
+                timeout_ms: None,
+            }),
+            dir.path(),
+        )
+        .is_none());
     }
 
     #[test]
