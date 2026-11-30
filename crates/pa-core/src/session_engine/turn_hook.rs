@@ -300,9 +300,8 @@ mod tests {
     /// test payloads must speak that shell's quoting.
     #[cfg(windows)]
     fn shell_is_bash() -> bool {
-        crate::platform::get_shell_config(None).map_or(false, |config| {
-            config.shell.to_ascii_lowercase().contains("bash")
-        })
+        crate::platform::get_shell_config(None)
+            .is_ok_and(|config| config.shell.to_ascii_lowercase().contains("bash"))
     }
 
     /// A command that prints the given JSON on stdout in the configured

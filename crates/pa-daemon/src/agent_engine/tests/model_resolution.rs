@@ -1481,7 +1481,7 @@ fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
 /// A direct-call seam (a slash command, compaction, refinement) reads the
 /// session model and then reaches the provider itself: the target's auth
 /// headers must therefore ride on the model it hands back, or a provider
-/// routing on a required header answers 400 (opencode-go: MissingSessionID).
+/// routing on a required header answers 400 (opencode-go: `MissingSessionID`).
 #[test]
 fn session_model_carries_the_target_headers() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1489,7 +1489,7 @@ fn session_model_carries_the_target_headers() {
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
-        agent_dir: agent_dir.clone(),
+        agent_dir,
         provider: Some("battery".to_string()),
         model: Some("mock-1".to_string()),
         api_key: None,
