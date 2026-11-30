@@ -1471,7 +1471,10 @@ fn session_model_carries_the_target_headers() {
     let mut model = engine.resolve_registry_model().expect("resolved model");
     assert!(model.headers.is_none(), "resolution alone carries none");
     model.headers = None;
-    *engine.provider_target.write().expect("provider target lock") =
+    *engine
+        .provider_target
+        .write()
+        .expect("provider target lock") =
         Some(pa_core::session_engine::provider_adapter::ProviderTarget {
             api_key: None,
             model,
@@ -1483,8 +1486,7 @@ fn session_model_carries_the_target_headers() {
         });
     let live = engine.session_model().expect("session model");
     assert_eq!(
-        live
-            .headers
+        live.headers
             .as_ref()
             .and_then(|headers| headers.get("x-opencode-session"))
             .map(String::as_str),
