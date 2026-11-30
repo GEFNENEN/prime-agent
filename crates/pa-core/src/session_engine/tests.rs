@@ -1861,9 +1861,8 @@ async fn an_admitted_turn_runs_the_turn_hook_into_the_system_prompt() {
             // The hook command runs through the platform shell (bash when
             // Git Bash resolves, `cmd.exe` otherwise).
             let payload = r#"{"hookSpecificOutput":{"additionalContext":"HOOKED"}}"#;
-            let is_bash = crate::platform::get_shell_config(None).map_or(false, |config| {
-                config.shell.to_ascii_lowercase().contains("bash")
-            });
+            let is_bash = crate::platform::get_shell_config(None)
+                .is_ok_and(|config| config.shell.to_ascii_lowercase().contains("bash"));
             if is_bash {
                 format!("printf '%s' '{payload}'")
             } else {
@@ -1953,9 +1952,8 @@ async fn an_agent_end_writes_back_through_the_stop_hook() {
     let command = {
         #[cfg(windows)]
         {
-            let is_bash = crate::platform::get_shell_config(None).map_or(false, |config| {
-                config.shell.to_ascii_lowercase().contains("bash")
-            });
+            let is_bash = crate::platform::get_shell_config(None)
+                .is_ok_and(|config| config.shell.to_ascii_lowercase().contains("bash"));
             if is_bash {
                 format!(
                     "cat > '{}'",
