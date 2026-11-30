@@ -62,3 +62,4 @@
 - 表里的 hash 会被 rebase 重写。按英文提交标题重新定位，不要用中文摘要 grep。
 - 只保留“外部客户端会消费”的 core/daemon 补丁；TUI 变更默认不进主干。
 - Windows 已知基线：A2A 两个 child-agent 测试会挂，纯上游也挂；不要把它当同步回归。
+- 上游 `f0b185074` 在 Windows debug 下跑 `-p` / `eval_composition_e2e` 会栈溢出；纯上游同二进制已复现，release 构建正常。
