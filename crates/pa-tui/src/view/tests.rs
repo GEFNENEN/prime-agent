@@ -1870,8 +1870,8 @@ fn minimal_detail_hides_tool_cards_shell_completions_and_inbox_notices() {
             text: "inbox-body".to_string(),
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
-            pid: Some(7),
-            exit_code: Some(0),
+            label: "Background shell command finished".to_string(),
+            failed: false,
             content: "shell-body".to_string(),
         })),
         ChatEntry::InjectedPrompt(Box::new(crate::custom_message::InjectedPromptRow {
@@ -1949,8 +1949,10 @@ fn minimal_detail_hides_tool_cards_shell_completions_and_inbox_notices() {
             && overview.contains("Background shell command finished")
             && overview.contains("Context compacted")
             && overview.contains("Agent message")
-            && overview.contains("Agent inbox")
-            && overview.contains("inbox-body"),
+            &&
+            // Since the inbox-run collapse, overview paints the run's counter
+            // line only; the per-notice body needs the All expansion.
+            overview.contains("Agent inbox"),
         "the overview level restores the tool and shell rows: {overview}"
     );
     assert!(

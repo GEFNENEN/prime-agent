@@ -62,6 +62,7 @@ fn stalled_child(
             semantic_spawn: None,
             factory_child: false,
             factory_contract: None,
+            refine_child: false,
         },
     )
     .unwrap();
