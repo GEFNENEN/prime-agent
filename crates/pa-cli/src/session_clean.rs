@@ -262,11 +262,10 @@ fn print_report(report: &Report, options: &Options) {
         println!();
     }
     println!(
-        "scanned {} session(s); {verb} {} ({}){}",
+        "scanned {} session(s); {verb} {} ({})",
         report.scanned,
         report.empty.len(),
-        human_bytes(report.bytes_freed),
-        if report.empty.is_empty() { "" } else { "" }
+        human_bytes(report.bytes_freed)
     );
     if !report.kept.is_empty() {
         let mut counts: Vec<(&'static str, usize)> = Vec::new();
