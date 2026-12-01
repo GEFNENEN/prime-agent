@@ -11,6 +11,7 @@ use serde::Deserialize;
 use super::bank;
 use super::client::Client;
 use super::config::{Config, FALLBACK_BUDGET_MS, MAX_HOOK_REFLECT_MS};
+use super::seed::SEED_TRIGGER_VERSION;
 use super::state::{self, PageCache, PageTitle, PromptCache};
 use super::truncate_chars;
 
@@ -28,6 +29,18 @@ pub(crate) struct PromptInput {
 /// Run one prompt turn; returns the text to inject, or `None` for a quiet
 /// turn (the hook's stdout stays empty).
 pub(crate) async fn run(config: &Config, state_root: &Path, input: PromptInput) -> Option<String> {
+    run_with_spawn(config, state_root, input, super::seed::spawn).await
+}
+
+/// The prompt hook with an injectable detached-worker starter. Production
+/// calls [`run`]; tests use this seam to count or deny starts without
+/// launching a child process.
+pub(crate) async fn run_with_spawn(
+    config: &Config,
+    state_root: &Path,
+    input: PromptInput,
+    spawn_seed: impl Fn(&Path) -> bool,
+) -> Option<String> {
     let prompt = input.prompt.trim();
     if prompt.is_empty() {
         return None;
@@ -51,8 +64,9 @@ pub(crate) async fn run(config: &Config, state_root: &Path, input: PromptInput) 
     let mut cache: PromptCache = state::read_json(&cache_path).unwrap_or_default();
     let turns = cache.turns.saturating_add(1);
     let client = Client::new(&config, &bank);
-    if turns == 1 && config.auto_seed {
-        super::seed::spawn(&cwd);
+    let needs_seed = config.auto_seed && cache.seed_trigger_version != Some(SEED_TRIGGER_VERSION);
+    if needs_seed && spawn_seed(&cwd) {
+        cache.seed_trigger_version = Some(SEED_TRIGGER_VERSION);
     }
 
     let mut reflect_ran_this_turn = false;

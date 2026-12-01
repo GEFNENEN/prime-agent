@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -352,6 +353,7 @@ async fn a_cached_answer_survives_a_restart_without_another_reflect() {
                 list: Vec::new(),
             }),
             bank: Some("coding-agent::test".to_string()),
+            seed_trigger_version: None,
         },
     )
     .expect("seed cache");
@@ -367,6 +369,157 @@ async fn a_cached_answer_survives_a_restart_without_another_reflect() {
     let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache survives");
     assert_eq!(cache.turns, 2);
     assert_eq!(cache.reflect_answer.as_deref(), Some("CACHED"));
+}
+
+fn seed_trigger_config() -> Config {
+    let mut config = config("http://127.0.0.1:1");
+    config.auto_seed = true;
+    config.auto_reflect = false;
+    config.page_refresh_every_turns = 0;
+    config
+}
+
+fn counting_spawn(calls: Arc<AtomicUsize>, started: bool) -> impl Fn(&Path) -> bool {
+    move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        started
+    }
+}
+
+fn old_prompt_cache(path: &Path, turns: u64) {
+    state::write_json(
+        path,
+        &json!({
+            "turns": turns,
+            "reflectAnswer": "",
+            "pages": {"atTurn": turns, "list": []},
+            "bank": "coding-agent::test"
+        }),
+    )
+    .expect("old prompt cache");
+}
+
+#[tokio::test]
+async fn an_existing_session_backfills_once_at_the_seed_trigger_version() {
+    let state_root = tempfile::tempdir().expect("state root");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let dir = state::session_dir(state_root.path(), "existing");
+    std::fs::create_dir_all(&dir).expect("session dir");
+    old_prompt_cache(&dir.join("prompt.json"), 76);
+    let config = seed_trigger_config();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let first = prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("old session", cwd.path(), "existing"),
+        counting_spawn(Arc::clone(&calls), true),
+    )
+    .await;
+    assert!(first.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache");
+    assert_eq!(cache.turns, 77);
+    assert_eq!(cache.seed_trigger_version, Some(seed::SEED_TRIGGER_VERSION));
+
+    let second = prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("next turn", cwd.path(), "existing"),
+        counting_spawn(Arc::clone(&calls), true),
+    )
+    .await;
+    assert!(second.is_none());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a second prompt under the same trigger version must not spawn again"
+    );
+    let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache");
+    assert_eq!(cache.turns, 78);
+    assert_eq!(cache.seed_trigger_version, Some(seed::SEED_TRIGGER_VERSION));
+}
+
+#[tokio::test]
+async fn a_new_session_starts_the_seed_worker_once() {
+    let state_root = tempfile::tempdir().expect("state root");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let config = seed_trigger_config();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let first = prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("new session", cwd.path(), "fresh"),
+        counting_spawn(Arc::clone(&calls), true),
+    )
+    .await;
+    assert!(first.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let cache: PromptCache =
+        state::read_json(&state::session_dir(state_root.path(), "fresh").join("prompt.json"))
+            .expect("cache");
+    assert_eq!(cache.turns, 1);
+    assert_eq!(cache.seed_trigger_version, Some(seed::SEED_TRIGGER_VERSION));
+}
+
+#[tokio::test]
+async fn auto_seed_false_does_not_start_the_seed_worker() {
+    let state_root = tempfile::tempdir().expect("state root");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let dir = state::session_dir(state_root.path(), "lazy");
+    std::fs::create_dir_all(&dir).expect("session dir");
+    old_prompt_cache(&dir.join("prompt.json"), 5);
+    let mut config = seed_trigger_config();
+    config.auto_seed = false;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("lazy session", cwd.path(), "lazy"),
+        counting_spawn(Arc::clone(&calls), true),
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache");
+    assert_eq!(cache.seed_trigger_version, None);
+}
+
+#[tokio::test]
+async fn a_failed_seed_spawn_leaves_the_version_for_a_retry() {
+    let state_root = tempfile::tempdir().expect("state root");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let dir = state::session_dir(state_root.path(), "retry");
+    std::fs::create_dir_all(&dir).expect("session dir");
+    old_prompt_cache(&dir.join("prompt.json"), 5);
+    let config = seed_trigger_config();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("failed spawn", cwd.path(), "retry"),
+        counting_spawn(Arc::clone(&calls), false),
+    )
+    .await;
+    let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.seed_trigger_version, None);
+    assert_eq!(cache.turns, 6);
+
+    prompt::run_with_spawn(
+        &config,
+        state_root.path(),
+        prompt_input("retry spawn", cwd.path(), "retry"),
+        counting_spawn(Arc::clone(&calls), true),
+    )
+    .await;
+    let cache: PromptCache = state::read_json(&dir.join("prompt.json")).expect("cache");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.seed_trigger_version, Some(seed::SEED_TRIGGER_VERSION));
+    assert_eq!(cache.turns, 7);
 }
 
 #[tokio::test]

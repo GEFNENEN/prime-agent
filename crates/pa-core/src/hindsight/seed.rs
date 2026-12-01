@@ -25,6 +25,11 @@ use super::bank;
 use super::client::{Client, PageCreate, RetainItem, RetainRequest};
 use super::config::{Config, GitIngest};
 
+/// Bump this when existing sessions should run the cold-start pass again.
+/// The prompt cache records the version only after the detached worker starts,
+/// so a failed spawn retries on the next prompt instead of waiting for a bump.
+pub(crate) const SEED_TRIGGER_VERSION: u32 = 1;
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const TREE_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,11 +132,13 @@ pub(crate) async fn run_with(cwd: &Path, state_root: &Path, config: &Config, ban
     }
 }
 
-/// Start the worker without waiting for it. A missing executable is a quiet
-/// no-op: the prompt hook must still complete if the binary was moved.
-pub(crate) fn spawn(cwd: &Path) {
+/// Start the worker without waiting for it. Returns whether the child process
+/// was started; the prompt hook records the trigger version only on `true`.
+/// A missing executable is a quiet `false`: the prompt hook must still complete
+/// if the binary was moved.
+pub(crate) fn spawn(cwd: &Path) -> bool {
     let Ok(executable) = std::env::current_exe() else {
-        return;
+        return false;
     };
     let mut command = StdCommand::new(executable);
     command
@@ -146,7 +153,7 @@ pub(crate) fn spawn(cwd: &Path) {
     crate::platform::process::set_new_process_group(&mut command);
     #[cfg(unix)]
     crate::platform::process::set_new_session(&mut command);
-    let _ = command.spawn();
+    command.spawn().is_ok()
 }
 
 /// A one-file lease beside the per-session state. Stale leases are reclaimed

@@ -1,5 +1,5 @@
-//! Durable per-session state: the prompt cache (one reflection + the page
-//! roster) and the write-back cursor. Files live under
+//! Durable per-session state: the prompt cache (one reflection, the page
+//! roster, and the seed trigger) and the write-back cursor. Files live under
 //! `<agent dir>/hindsight/sessions/<sanitized session id>/` so a worker
 //! restart resumes the same cache instead of reflecting again.
 
@@ -24,6 +24,11 @@ pub(crate) struct PromptCache {
     pub reflect_answer: Option<String>,
     pub pages: Option<PageCache>,
     pub bank: Option<String>,
+    /// The seed trigger version this session's detached cold-start worker
+    /// was last started for. Caches written before the versioned trigger
+    /// existed have no value, so an already-running session backfills on its
+    /// next prompt; a failed spawn leaves it unset so the next prompt retries.
+    pub seed_trigger_version: Option<u32>,
 }
 
 /// The roster snapshot and the turn it was fetched at.

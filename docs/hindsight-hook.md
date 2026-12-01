@@ -14,9 +14,9 @@ speak the existing `turnHook` / `stopHook` stdin/stdout contracts. No
 session-engine change is needed.
 
 A third hidden command, `prime-agent hindsight-hook seed <cwd>`, is the
-detached cold-start worker. The prompt hook starts it once on a session's
-first turn when `autoSeed` is enabled; it reads no stdin, writes no stdout,
-and exits 0 on every failure. The worker is deliberately outside the user
+detached cold-start worker. The prompt hook starts it at most once per session
+and seed trigger version when `autoSeed` is enabled; it reads no stdin, writes
+no stdout, and exits 0 on every failure. The worker is deliberately outside the user
 turn: a cold repository can spend minutes on its first Git seed and survey,
 and the prompt hook must still return inside its normal budget.
 
@@ -49,8 +49,13 @@ timeout, or a non-2xx response leaves the turn unchanged and the hook exits
 
 ## Cold-start initialization
 
-On the first prompt of a session, when `autoSeed` is true and the directory
-is a Git repository, the hook starts the detached worker. The worker takes a
+Each session starts the detached worker at most once per seed trigger version
+when `autoSeed` is true and the directory is a Git repository. The session
+cache records `seedTriggerVersion` only after the child process starts; a
+failed spawn leaves it unset and the next prompt retries. Caches written
+before the versioned trigger existed have no value, so an already-running
+session backfills on its next prompt. Raising `SEED_TRIGGER_VERSION` (currently
+1) deliberately repeats the pass for every session. The worker takes a
 per-bank lease under `<agent dir>/hindsight/seed/<bank>.lock` (stale after
 30 minutes), so concurrent sessions and processes run one pass instead of
 several. Before any write it resolves the bank exactly as the hooks do, so
@@ -163,7 +168,8 @@ cold-start leases live under `<agent dir>/hindsight/seed/` and are deleted
 when the worker exits:
 
 - `prompt.json`: `turns`, `reflectAnswer` (present even when empty, which
-  means "already attempted"), and the roster (`atTurn`, page titles).
+  means "already attempted"), the roster (`atTurn`, page titles), and
+  `seedTriggerVersion` (the last cold-start trigger this session started).
 - `retain.json`: retained turn count, prefix fingerprint, bank.
 
 The cache is per `session_id`, so a worker restart resumes it instead of
@@ -194,9 +200,10 @@ cargo test -p pa-core hindsight
 cargo test -p pa-cli --test hindsight_hook_e2e
 ```
 
-The cold-start tests in `crates/pa-core/src/hindsight/tests.rs` use a temp
-Git repository and the same fake server. They pin cold initialization, hot
-no-repeat, survey refresh, config switches, fail-open on 5xx, and the
+The cold-start tests in `crates/pa-core/src/hindsight/tests.rs` use temp state
+roots; the worker tests add a temp Git repository and the same fake server.
+They pin cold initialization, hot no-repeat, existing-session backfill, the
+failed-spawn retry, survey refresh, config switches, fail-open on 5xx, and the
 per-bank lease. They never touch a real bank or Docker.
 
 The tests use an in-process fake HTTP server and a temp agent directory;
