@@ -2,7 +2,7 @@
 
 基线：`upstream/main` @ `51f4ce239`（v0.10.6）
 版本：`0.10.6+custom.55`
-补丁数：**23**
+补丁数：**24**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -31,3 +31,4 @@
 | 38 | feat | MCP stdio 的 `env` 支持字面值（`{"value": ...}` 与 `--env-value CHILD=VALUE`） | `cffcd4703` |
 | 39 | fix | `python_repl` 的 per-call 超时上限跟随会话的 `pythonCellTimeoutMs` | `3c92530db` |
 | 40 | feat | 恢复 Hindsight 记忆（隐藏 hook，见 `docs/hindsight-hook.md`） | `5b963f51f` |
+| 43 | feat | Hindsight 冷启动：后台 bank/页面/Git seed 与结构 survey | `47db1f8db` |
