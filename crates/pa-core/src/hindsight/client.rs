@@ -2,6 +2,7 @@
 //! request-scoped (per-call timeouts), so a hung server can never outlive
 //! its hook budget.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -183,6 +184,100 @@ impl Client {
             .collect())
     }
 
+    /// One document-id query used by the seed worker's cold/hot checks.
+    /// Paginates like the JS `listDocumentIds`, bounded so a hostile or
+    /// broken server cannot keep a background worker alive forever.
+    pub(crate) async fn list_document_ids(
+        &self,
+        tag: &str,
+        tags_match: &str,
+        timeout: Duration,
+    ) -> Result<BTreeSet<String>> {
+        const PAGE_SIZE: usize = 500;
+        let mut ids = BTreeSet::new();
+        let mut offset = 0usize;
+        loop {
+            let url = format!(
+                "{}?tags={}&tags_match={}&limit={PAGE_SIZE}&offset={offset}",
+                self.bank_url("/documents"),
+                encode_component(tag),
+                encode_component(tags_match),
+            );
+            let response = self
+                .request(reqwest::Method::GET, url, None, timeout)
+                .await?;
+            let response = ensure_success(response).await?;
+            let value: DocumentsResponse = response.json().await.context("documents response")?;
+            let returned = value.items.len();
+            for item in value.items {
+                if !item.id.is_empty() {
+                    ids.insert(item.id);
+                }
+            }
+            if returned < PAGE_SIZE || ids.len() >= value.total.unwrap_or(0) {
+                break;
+            }
+            offset = offset.saturating_add(PAGE_SIZE);
+            if offset >= 50_000 {
+                break;
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Apply the additive coding-bank manifest. The endpoint creates the
+    /// bank when needed; a server that predates bank import answers 404/405
+    /// and the worker continues with the legacy pipeline.
+    pub(crate) async fn import_bank(
+        &self,
+        manifest: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<()> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                self.bank_url("/import"),
+                Some(manifest.clone()),
+                timeout,
+            )
+            .await?;
+        let status = response.status();
+        if matches!(status.as_u16(), 404 | 405 | 501) {
+            anyhow::bail!("hindsight bank import unsupported: {status}");
+        }
+        ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Create one knowledge page. `Exists` covers the idempotent 409 the
+    /// server returns after another session has already seeded the page.
+    pub(crate) async fn create_page(
+        &self,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<PageCreate> {
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                self.bank_url("/knowledge-base/pages"),
+                Some(body.clone()),
+                timeout,
+            )
+            .await?;
+        match response.status().as_u16() {
+            200..=299 => Ok(PageCreate::Created),
+            409 => Ok(PageCreate::Exists),
+            404 | 405 | 501 => Ok(PageCreate::Unsupported),
+            status => {
+                let body = response.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "hindsight page create {status}: {}",
+                    super::truncate_chars(body.trim(), 500)
+                )
+            }
+        }
+    }
+
     /// The roster's source: flatten the knowledge-base tree to page titles.
     pub(crate) async fn list_pages(&self, timeout: Duration) -> Result<Vec<PageTitle>> {
         let response = self
@@ -312,6 +407,29 @@ struct RecallResponse {
 struct RecallHit {
     #[serde(default)]
     text: Option<String>,
+}
+
+/// The document-id list's shape.
+#[derive(Debug, Deserialize)]
+struct DocumentsResponse {
+    #[serde(default)]
+    items: Vec<DocumentItem>,
+    #[serde(default)]
+    total: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DocumentItem {
+    #[serde(default)]
+    id: String,
+}
+
+/// The result of one page creation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageCreate {
+    Created,
+    Exists,
+    Unsupported,
 }
 
 #[derive(Debug, Deserialize)]

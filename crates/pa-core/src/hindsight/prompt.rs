@@ -51,6 +51,9 @@ pub(crate) async fn run(config: &Config, state_root: &Path, input: PromptInput) 
     let mut cache: PromptCache = state::read_json(&cache_path).unwrap_or_default();
     let turns = cache.turns.saturating_add(1);
     let client = Client::new(&config, &bank);
+    if turns == 1 && config.auto_seed {
+        super::seed::spawn(&cwd);
+    }
 
     let mut reflect_ran_this_turn = false;
     if config.auto_reflect && cache.reflect_answer.is_none() {

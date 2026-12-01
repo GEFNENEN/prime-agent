@@ -25,6 +25,10 @@ pub(crate) const DEFAULT_REFLECT_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const DEFAULT_PAGE_REFRESH_EVERY_TURNS: u64 = 10;
 /// The fallback tiers' shared budget (JS `HOOK_FALLBACK_BUDGET_MS`).
 pub(crate) const FALLBACK_BUDGET_MS: u64 = 7_000;
+/// The JS `DEFAULT_SEED_LIMIT`: commit messages in the first seed.
+pub(crate) const DEFAULT_SEED_LIMIT: u64 = 300;
+/// The JS `surveyRefreshCommits` default.
+pub(crate) const DEFAULT_SURVEY_REFRESH_COMMITS: u64 = 20;
 
 /// The daemon-mode port default.
 const DEFAULT_DAEMON_PORT: u16 = 9077;
@@ -52,6 +56,34 @@ struct RawConfig {
     harness: Option<String>,
     opt_in_only: Option<bool>,
     opt_in_paths: Option<Vec<String>>,
+    auto_seed: Option<bool>,
+    seed_limit: Option<u64>,
+    codebase_survey: Option<bool>,
+    survey_refresh_commits: Option<u64>,
+    git_ingest: Option<String>,
+    manage_bank_config: Option<bool>,
+}
+
+/// How much Git history the seed worker ingests. The values are the JS
+/// `gitIngest` modes: `none` disables Git ingestion, `message` writes the
+/// commit-message log, and `full` also deepens recent commits with diffs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum GitIngest {
+    None,
+    #[default]
+    Message,
+    Full,
+}
+
+impl GitIngest {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "none" => Some(Self::None),
+            "message" => Some(Self::Message),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
 }
 
 /// One `banks.<id>` section. Only the fields the bridge acts on are read;
@@ -66,6 +98,12 @@ pub(crate) struct RawBankOverride {
     pub retain_sessions: Option<bool>,
     pub reflect_timeout_ms: Option<u64>,
     pub page_refresh_every_turns: Option<u64>,
+    pub auto_seed: Option<bool>,
+    pub seed_limit: Option<u64>,
+    pub codebase_survey: Option<bool>,
+    pub survey_refresh_commits: Option<u64>,
+    pub git_ingest: Option<String>,
+    pub manage_bank_config: Option<bool>,
 }
 
 /// Environment access, injected so tests never mutate the process env.
@@ -102,6 +140,12 @@ pub(crate) struct Config {
     pub opt_in_only: bool,
     pub opt_in_paths: Vec<String>,
     pub harness: String,
+    pub auto_seed: bool,
+    pub seed_limit: u64,
+    pub codebase_survey: bool,
+    pub survey_refresh_commits: u64,
+    pub git_ingest: GitIngest,
+    pub manage_bank: bool,
 }
 
 impl Config {
@@ -195,6 +239,27 @@ impl Config {
                 .var("HINDSIGHT_HARNESS")
                 .or_else(|| raw.harness.clone())
                 .unwrap_or_else(|| "prime-agent".to_string()),
+            auto_seed: boolean(env, "HINDSIGHT_AUTO_SEED")
+                .or(raw.auto_seed)
+                .unwrap_or(true),
+            seed_limit: number(env, "HINDSIGHT_SEED_LIMIT")
+                .or(raw.seed_limit)
+                .unwrap_or(DEFAULT_SEED_LIMIT),
+            codebase_survey: boolean(env, "HINDSIGHT_CODEBASE_SURVEY")
+                .or(raw.codebase_survey)
+                .unwrap_or(true),
+            survey_refresh_commits: number(env, "HINDSIGHT_SURVEY_REFRESH_COMMITS")
+                .or(raw.survey_refresh_commits)
+                .unwrap_or(DEFAULT_SURVEY_REFRESH_COMMITS),
+            git_ingest: env
+                .var("HINDSIGHT_GIT_INGEST")
+                .as_deref()
+                .and_then(GitIngest::parse)
+                .or_else(|| raw.git_ingest.as_deref().and_then(GitIngest::parse))
+                .unwrap_or_default(),
+            manage_bank: boolean(env, "HINDSIGHT_MANAGE_BANK_CONFIG")
+                .or(raw.manage_bank_config)
+                .unwrap_or(true),
         }
     }
 
@@ -219,6 +284,24 @@ impl Config {
         }
         if let Some(value) = section.page_refresh_every_turns {
             config.page_refresh_every_turns = value;
+        }
+        if let Some(value) = section.auto_seed {
+            config.auto_seed = value;
+        }
+        if let Some(value) = section.seed_limit {
+            config.seed_limit = value;
+        }
+        if let Some(value) = section.codebase_survey {
+            config.codebase_survey = value;
+        }
+        if let Some(value) = section.survey_refresh_commits {
+            config.survey_refresh_commits = value;
+        }
+        if let Some(value) = section.git_ingest.as_deref().and_then(GitIngest::parse) {
+            config.git_ingest = value;
+        }
+        if let Some(value) = section.manage_bank_config {
+            config.manage_bank = value;
         }
         let id = section.bank.clone().unwrap_or_else(|| bank.to_string());
         (config, id)
