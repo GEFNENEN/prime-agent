@@ -95,6 +95,9 @@ fn config_file(dir: &Path, url: &str, bank: &str) -> std::path::PathBuf {
             "apiUrl": url,
             "bankId": bank,
             "reflectTimeoutMs": 2000,
+            // The prompt hook starts a detached cold-start worker when this
+            // is enabled; the e2e's one-shot server must see only the hook.
+            "autoSeed": false,
         })
         .to_string(),
     )

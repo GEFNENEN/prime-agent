@@ -16,6 +16,7 @@ mod client;
 mod config;
 mod prompt;
 mod retain;
+mod seed;
 mod state;
 
 #[cfg(test)]
@@ -73,6 +74,19 @@ fn state_root() -> PathBuf {
         || std::env::temp_dir().join("prime-agent-hindsight"),
         |dir| dir.join("hindsight"),
     )
+}
+
+/// Run the detached cold-start worker. The hidden CLI entry calls this; the
+/// prompt hook only starts it as a child process and never awaits it.
+pub async fn run_seed(cwd: &str) {
+    let path = if cwd.trim().is_empty() {
+        std::env::current_dir().ok()
+    } else {
+        Some(PathBuf::from(cwd.trim()))
+    };
+    if let Some(path) = path {
+        seed::run(&path).await;
+    }
 }
 
 /// Truncate on a character boundary, marking the cut with an ellipsis.

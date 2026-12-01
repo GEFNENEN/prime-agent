@@ -15,6 +15,7 @@ use super::bank;
 use super::config::{Config, Env, DEFAULT_BANK_TEMPLATE};
 use super::prompt::{self, PromptInput};
 use super::retain::{self, StopInput};
+use super::seed;
 use super::state::{self, PromptCache, RetainCursor};
 
 // ---------------------------------------------------------------------------
@@ -228,6 +229,12 @@ fn config(url: &str) -> Config {
         opt_in_only: false,
         opt_in_paths: Vec::new(),
         harness: "prime-agent".to_string(),
+        auto_seed: false,
+        seed_limit: 300,
+        codebase_survey: true,
+        survey_refresh_commits: 20,
+        git_ingest: super::config::GitIngest::Message,
+        manage_bank: true,
     }
 }
 
@@ -699,8 +706,23 @@ fn the_config_file_and_environment_overrides_resolve() {
             "autoReflect": false,
             "reflectTimeoutMs": 1234,
             "pageRefreshEveryTurns": 3,
+            "autoSeed": false,
+            "seedLimit": 42,
+            "codebaseSurvey": false,
+            "surveyRefreshCommits": 7,
+            "gitIngest": "full",
+            "manageBankConfig": false,
             "banks": {
-                "coding": {"disabled": true, "bank": "renamed"}
+                "coding": {
+                    "disabled": true,
+                    "bank": "renamed",
+                    "autoSeed": true,
+                    "seedLimit": 5,
+                    "codebaseSurvey": true,
+                    "surveyRefreshCommits": 2,
+                    "gitIngest": "none",
+                    "manageBankConfig": true
+                }
             },
         })
         .to_string(),
@@ -721,9 +743,21 @@ fn the_config_file_and_environment_overrides_resolve() {
     assert!(!config.auto_reflect);
     assert_eq!(config.reflect_timeout_ms, 1234);
     assert_eq!(config.page_refresh_every_turns, 3);
+    assert!(!config.auto_seed);
+    assert_eq!(config.seed_limit, 42);
+    assert!(!config.codebase_survey);
+    assert_eq!(config.survey_refresh_commits, 7);
+    assert_eq!(config.git_ingest, super::config::GitIngest::Full);
+    assert!(!config.manage_bank);
     let (bank_config, bank_id) = config.for_bank("coding");
     assert_eq!(bank_id, "renamed");
     assert!(bank_config.disabled);
+    assert!(bank_config.auto_seed);
+    assert_eq!(bank_config.seed_limit, 5);
+    assert!(bank_config.codebase_survey);
+    assert_eq!(bank_config.survey_refresh_commits, 2);
+    assert_eq!(bank_config.git_ingest, super::config::GitIngest::None);
+    assert!(bank_config.manage_bank);
 }
 
 #[test]
@@ -748,4 +782,421 @@ fn an_absent_config_defaults_to_the_local_server() {
     let env = MapEnv(BTreeMap::new());
     let config = Config::load_with(&env);
     assert_eq!(config.api_url, super::config::DEFAULT_API_URL);
+}
+
+// ---------------------------------------------------------------------------
+// Cold-start seed
+// ---------------------------------------------------------------------------
+
+fn init_git_repo(path: &Path) -> String {
+    std::fs::create_dir_all(path).expect("repo dir");
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.name", "test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["commit", "--allow-empty", "-m", "initial commit"],
+    ] {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(path).args(args);
+        let output = command.output().expect("git available");
+        assert!(
+            output.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git head");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn git_line(path: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn add_commits(path: &Path, count: usize) {
+    for index in 0..count {
+        git_line(
+            path,
+            &["commit", "--allow-empty", "-m", &format!("change {index}")],
+        );
+    }
+}
+
+fn seed_config(url: &str) -> Config {
+    let mut config = config(url);
+    config.auto_seed = true;
+    config.seed_limit = 20;
+    config.codebase_survey = true;
+    config.survey_refresh_commits = 20;
+    config.git_ingest = super::config::GitIngest::Message;
+    config.manage_bank = true;
+    config
+}
+
+fn retained_ids(server: &TestServer) -> Vec<String> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/memories"))
+        .filter_map(|request| {
+            request.body["items"][0]["document_id"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+fn retained_any(server: &TestServer, needle: &str) -> bool {
+    retained_ids(server).iter().any(|id| id.contains(needle))
+}
+
+async fn cold_server() -> TestServer {
+    TestServer::start(vec![
+        Route::ok("POST", "/import", json!({})),
+        Route::ok("POST", "/knowledge-base/pages", json!({})),
+        Route::ok("POST", "/memories", json!({})),
+        Route::ok("GET", "/knowledge-base/tree", json!({"roots": []})),
+        Route::ok("GET", "/documents", json!({"items": [], "total": 0})),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn a_cold_repository_seeds_git_pages_and_a_survey() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    let server = cold_server().await;
+    let state_root = tempfile::tempdir().expect("state");
+    let config = seed_config(&server.url);
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+
+    assert!(server.count("POST", "/import") >= 1);
+    let import = server
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST" && request.path.ends_with("/import"))
+        .expect("bank import")
+        .body;
+    assert!(
+        import["bank"]["retain_strategies"]["survey"].is_object(),
+        "the JS bank template's survey strategy is applied: {import}"
+    );
+    assert!(
+        import["bank"]["reflect_mission"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "the JS bank template's missions are applied"
+    );
+    assert_eq!(server.count("POST", "/knowledge-base/pages"), 5);
+    let ids = retained_ids(&server);
+    assert!(
+        ids.iter().any(|id| id.starts_with("gitlog:")),
+        "the Git log is retained: {ids:?}"
+    );
+    for id in [
+        "repository-component-map",
+        "repository-core-concepts",
+        "repository-conventions-and-patterns",
+        "repository-tech-stack-and-features",
+    ] {
+        assert!(ids.iter().any(|value| value == id), "missing {id}: {ids:?}");
+    }
+    assert!(
+        ids.iter().any(|id| id.starts_with("survey-baseline:")),
+        "the survey baseline is recorded: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn full_git_ingest_writes_recent_commit_diffs_once() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    add_commits(repo.path(), 2);
+    let server = cold_server().await;
+    let state_root = tempfile::tempdir().expect("state");
+    let mut config = seed_config(&server.url);
+    config.git_ingest = super::config::GitIngest::Full;
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+
+    let ids = retained_ids(&server);
+    assert!(
+        ids.iter().any(|id| id.starts_with("git:")),
+        "full mode writes per-commit documents: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_hot_repository_does_not_repeat_git_or_survey_writes() {
+    let repo = tempfile::tempdir().expect("repo");
+    let _head = init_git_repo(repo.path());
+    let gitlog_id = format!(
+        "gitlog:{}",
+        repo.path()
+            .file_name()
+            .expect("repo name")
+            .to_string_lossy()
+    );
+    let server = TestServer::start(vec![
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Aupload",
+            json!({"items": [
+                {"id": "repository-component-map"},
+                {"id": "repository-core-concepts"},
+                {"id": "repository-conventions-and-patterns"},
+                {"id": "repository-tech-stack-and-features"}
+            ], "total": 4}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Asurvey-baseline",
+            json!({"items": [{"id": "survey-baseline:deadbeef"}], "total": 1}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=gitlog-head%3A",
+            json!({"items": [{"id": gitlog_id.clone()}], "total": 1}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Agit",
+            json!({"items": [{"id": gitlog_id}], "total": 1}),
+        ),
+        Route::ok("GET", "/documents", json!({"items": [], "total": 0})),
+        Route::ok("POST", "/import", json!({})),
+        Route::ok("POST", "/knowledge-base/pages", json!({})),
+        Route::ok("POST", "/memories", json!({})),
+        Route::ok("GET", "/knowledge-base/tree", json!({"roots": []})),
+    ])
+    .await;
+    let state_root = tempfile::tempdir().expect("state");
+    let config = seed_config(&server.url);
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+
+    let ids = retained_ids(&server);
+    assert!(ids.is_empty(), "hot bank repeats writes: {ids:?}");
+    assert!(server.count("GET", "/documents") >= 3);
+}
+
+#[tokio::test]
+async fn a_stale_survey_is_refreshed_after_enough_commits() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    add_commits(repo.path(), 20);
+    let parent = git_line(repo.path(), &["rev-parse", "HEAD~20"]);
+    let gitlog_id = format!(
+        "gitlog:{}",
+        repo.path()
+            .file_name()
+            .expect("repo name")
+            .to_string_lossy()
+    );
+    let baseline = format!("survey-baseline:{parent}");
+    let server = TestServer::start(vec![
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Aupload",
+            json!({"items": [
+                {"id": "repository-component-map"},
+                {"id": "repository-core-concepts"},
+                {"id": "repository-conventions-and-patterns"},
+                {"id": "repository-tech-stack-and-features"}
+            ], "total": 4}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Asurvey-baseline",
+            json!({"items": [{"id": baseline.clone()}], "total": 1}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=gitlog-head%3A",
+            json!({"items": [{"id": gitlog_id.clone()}], "total": 1}),
+        ),
+        Route::ok(
+            "GET",
+            "/documents?tags=source%3Agit",
+            json!({"items": [{"id": gitlog_id}], "total": 1}),
+        ),
+        Route::ok("GET", "/documents", json!({"items": [], "total": 0})),
+        Route::ok("POST", "/import", json!({})),
+        Route::ok("POST", "/knowledge-base/pages", json!({})),
+        Route::ok("POST", "/memories", json!({})),
+        Route::ok("GET", "/knowledge-base/tree", json!({"roots": []})),
+    ])
+    .await;
+    let state_root = tempfile::tempdir().expect("state");
+    let config = seed_config(&server.url);
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+
+    let ids = retained_ids(&server);
+    assert!(
+        ids.iter().any(|id| id == "repository-core-concepts"),
+        "stale survey findings are refreshed: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id.starts_with("survey-baseline:")),
+        "the refreshed baseline is recorded: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn configuration_switches_stop_seeding_at_their_boundaries() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    let state_root = tempfile::tempdir().expect("state");
+
+    let server = cold_server().await;
+    let mut disabled = seed_config(&server.url);
+    disabled.auto_seed = false;
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &disabled,
+        "coding-agent::test",
+    )
+    .await;
+    assert_eq!(server.requests().len(), 0, "autoSeed=false must be lazy");
+
+    let server = cold_server().await;
+    let mut no_survey = seed_config(&server.url);
+    no_survey.codebase_survey = false;
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &no_survey,
+        "coding-agent::test",
+    )
+    .await;
+    assert!(
+        retained_any(&server, "gitlog:"),
+        "git seeding still runs without the survey"
+    );
+    assert!(
+        !retained_any(&server, "repository-component-map"),
+        "codebaseSurvey=false must not write survey documents"
+    );
+
+    let server = cold_server().await;
+    let mut no_git = seed_config(&server.url);
+    no_git.git_ingest = super::config::GitIngest::None;
+    no_git.codebase_survey = false;
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &no_git,
+        "coding-agent::test",
+    )
+    .await;
+    assert!(
+        !retained_any(&server, "gitlog:"),
+        "gitIngest=none must skip Git documents"
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_service_fails_open_without_writes() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    let server = TestServer::start(vec![
+        Route::status("POST", "/import", 503),
+        Route::status("POST", "/knowledge-base/pages", 503),
+        Route::status("GET", "/knowledge-base/tree", 503),
+        Route::status("GET", "/documents", 503),
+    ])
+    .await;
+    let state_root = tempfile::tempdir().expect("state");
+    let config = seed_config(&server.url);
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+
+    assert_eq!(server.count("POST", "/memories"), 0);
+}
+
+#[tokio::test]
+async fn a_held_seed_lock_skips_the_second_worker() {
+    let repo = tempfile::tempdir().expect("repo");
+    init_git_repo(repo.path());
+    let server = cold_server().await;
+    let state_root = tempfile::tempdir().expect("state");
+    let config = seed_config(&server.url);
+    let lock = seed::SeedLock::acquire(state_root.path(), "coding-agent::test")
+        .expect("first worker owns the lock");
+
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "a duplicate worker must back off"
+    );
+
+    drop(lock);
+    seed::run_with(
+        repo.path(),
+        state_root.path(),
+        &config,
+        "coding-agent::test",
+    )
+    .await;
+    assert!(
+        server.count("POST", "/import") >= 1,
+        "lock release resumes work"
+    );
 }
