@@ -20,7 +20,8 @@
 ## 2. 分支模型
 
 - `main`：上游镜像。**只沿稳定 tag 快进**，不落任何本地提交。
-- `custom`：我们的补丁分支。提交链 = 基线 + 补丁（当前 13 个，见 PATCHES.md）。
+- `custom`：我们的补丁分支。提交链 = 基线 + 补丁（数量以
+  [PATCHES.md](PATCHES.md) 的表格为准，本文件不再写死数字）。
 - 基线选择：
   - 有新的稳定 tag（`v0.10.x`）时，优先 rebase 到稳定 tag；
   - 上游长期不发稳定版时，可临时以最新 beta tag 为基线，待稳定版发布后再
@@ -29,8 +30,16 @@
   （`crates/pa-cli/src/config.rs` 的 `packaged_manifest_version`），beta 基线
   构建会显示 beta 版本号。部署时应同步该文件（以及存在时的
   `.prime-agent-install`）。
+- custom 构建的版本号带 build metadata 后缀 `+custom.<N>`（如
+  `0.10.1+custom.18`）：`--version` 能区分 fork 构建，而 semver 比较忽略
+  build metadata，不会让更新器把 fork 判成比基线更旧。部署时
+  `package.json` 与 `.prime-agent-install` 必须写入完整字符串。
 - 上游 beta tag 常带一个 tag-only 提交（只改 `Cargo.toml`/`Cargo.lock`
   版本行，分支不包含），基线直接取该 tag 提交。
+- **不采用上游的 `.changes/` 变更片段**：那个目录的检查只在向
+  `PrimeIntellect-ai/prime-agent` 开 PR 时触发（`.changes/README.md` 的
+  changelog 片段门禁），而本 fork 直接推 `custom` 分支，从不向该仓库开 PR，
+  门禁永远不会运行。变更记录以 [PATCHES.md](PATCHES.md) 为准。
 
 ## 3. 同步上游（标准流程）
 
@@ -65,11 +74,11 @@ git fetch upstream --tags --prune
 6. **存活检查**（至少跑一遍，防止补丁被静默吞掉）：
    ```powershell
    rg -n "KERNEL_BUSY_REUSE_WAIT_MS|30_000" crates/pa-core/src/kernel/shared.rs
-   rg -n "eq_ignore_ascii_case\(\"Authorization\"\)" crates/pa-ai/src/providers
+   rg -n "opencode_headers::apply|eq_ignore_ascii_case" crates/pa-ai/src/providers
    rg -n "CREATE_NO_WINDOW" crates/pa-core/src/platform/process.rs
    rg -n "turn_hook|set_turn_hook" crates/pa-core/src/session_engine/engine.rs
    rg -n "stop_hook|set_stop_hook" crates/pa-core/src/session_engine/engine.rs
-   rg -n "retry_nudge" crates/pa-core/src/session_engine
+   rg -n "stalled_run_notice" crates/pa-daemon/src/agent_engine
    rg -n "clean_kernel_state" crates/pa-cli/src
    rg -n "resolve_theme" crates/pa-tui/src
    ```
@@ -90,11 +99,14 @@ git fetch upstream --tags --prune
 
 | 位置 | 原因 | 处理要点 |
 | --- | --- | --- |
-| `crates/pa-core/src/session_engine/engine.rs` | turnHook 接在 `transform_context` / `get_system_prompt` 组装处；stopHook 接在 AgentEnd | 保留上游新的闭包/结构，把 hook 包装插到最外层；确认 `set_turn_hook` / `set_stop_hook` / `set_retry_nudge_slot` 都还在 |
+| `crates/pa-core/src/session_engine/engine.rs` | turnHook 接在 `transform_context` / `get_system_prompt` 组装处；stopHook 接在 AgentEnd | 保留上游新的闭包/结构，把 hook 包装插到最外层；确认 `set_turn_hook` / `set_stop_hook` 都还在 |
 | `crates/pa-core/src/settings/{types,load}.rs` | 上游新增设置键（如保留未知键） | 我们的 `turnHook/stopHook/updateGuard` 字段作为增量保留 |
-| `crates/pa-core/src/session_engine/mod.rs`、`wiring.rs` | `AgentSession` 字段与构造 | 新字段（如 `retry_nudge`）与初始化、setter 一起保留 |
-| `crates/pa-daemon/src/agent_engine/turn/model.rs` | 空回复重试在 attempt 闭包内 | 对齐上游循环结构后重新插入；`drop_trailing_assistant` 必须在重跑前调用 |
+| `crates/pa-core/src/session_engine/mod.rs`、`wiring.rs` | `AgentSession` 字段与构造 | 新字段（如 `turn_hook`）与初始化、setter 一起保留 |
+| `crates/pa-daemon/src/agent_engine/turn/model.rs` | 子代理停滞通知挂在回合 settle 之前（`is_empty_reply` 且 `!owes_answer`） | 对齐上游的 `settle` / `incomplete_reply` 结构后重新插入：上游的判定只管用户回合，注入消息的沉默仍要自己通知父代理 |
 | `crates/pa-ai/src/utils_inner/http.rs` | 流式空闲超时包在 `next_text/next_bytes` | 上游若重构 stream 读取，超时逻辑要跟着搬到新的底层读取函数 |
+| `crates/pa-core/src/models/registry.rs` 及 7 处 registry 构造点 | 上游会删/改 registry 的私有模型鉴权 API（#4044 删掉了整个 `load_private_authorization_from_cache()`） | 删调用、留 `apply_visibility(...)`；被降级成 `let registry` 的改回 `let mut`。构造点在 `runtime_wiring.rs`、`pa-cli/src/print_rlm.rs`、`turn/run_once.rs`、`image_route.rs`、`model_catalog.rs`、`rpc/model_commands.rs`、`state_getters/usage.rs` |
+| `crates/pa-tui/src/agents_view_state.rs` | 上游会重写 agents view 的列宽规则（#4036） | 上游的算法赢；本分支的 `.min(44)` 与它的测试一起删，只保留「列里显示 `provider / model`」 |
+| `Cargo.toml` 的 `[profile.dev]` | 本分支的 `incremental = false` 与上游自己的 `[profile.dev]` 撞成 duplicate table | 并进上游那张表，不要再追加第二份 |
 
 rebase 期间不要用 `git rebase -i` 手工压缩历史；补丁保持独立提交，便于逐项
 移植和逐项验证。
@@ -103,9 +115,10 @@ rebase 期间不要用 `git rebase -i` 手工压缩历史；补丁保持独立�
 
 | 改动领域 | 命令 |
 | --- | --- |
-| turnHook / stopHook / retry_nudge | `cargo test -p pa-core turn_hook stop_hook retry_nudge --lib` |
-| 空回复重试（daemon 真实 HTTP/SSE） | `cargo test -p pa-daemon empty_reply --lib` |
-| Authorization 去重 | `cargo test -p pa-ai authorization_header --lib` |
+| turnHook / stopHook | `cargo test -p pa-core --lib turn_hook`，`stop_hook` 同样逐个跑（`cargo test` 只接受一个 TESTNAME） |
+| Hindsight Rust 桥（prompt/stop） | `cargo test -p pa-core hindsight`；`cargo test -p pa-cli --test hindsight_hook_e2e`（假 HTTP 服务，不连真实 Hindsight） |
+| 子代理停滞通知（faux 引擎） | `cargo test -p pa-daemon --lib empty_reply`；同一 crate 的 `incomplete_reply` 是上游的重试，一起跑 |
+| Authorization 去重 | `cargo test -p pa-ai --lib authorization` |
 | CLI 命令 | `cargo test -p pa-cli --lib`（端口类失败可能是环境性，见下） |
 | 全量回归对照 | 见下方「基线对照」 |
 
@@ -129,9 +142,22 @@ git worktree remove --force ../pa-base-check
 - `pa-core --lib`：`session::window`（稀疏文件权限）、`shell_utils`（bash）、
   `path_utils`（HOME）、`packages`（npm/git）、`kernel::orphan_journal`
   （Linux 进程标识）等，在 Windows 上可能成批失败。
+- `session_engine::tests::an_agent_end_writes_back_through_the_stop_hook` 与
+  `session_engine::stop_hook::tests::a_custom_only_run_skips_the_command`：
+  在 Windows + `more > <file>` 重定向下会读到「文件已存在但内容为空」的瞬态，
+  已在上游 `v0.10.2-beta.10` 上 10/10 复现，属于测试自身的写入竞态，不是回归。
 - 端口相关测试（`mcp_login`、OAuth 回调等）：Windows 上某些端口段可能被
   HNS/WinNAT 类组件保留，报 `os error 10048`（端口被占用），与代码无关。
   管理员执行 `net stop winnat && net start winnat` 可临时缓解。
+
+**基线自己编不过时，先证伪再修**：beta tag 可能带着编译不过的测试目标
+（实测 `v0.10.3-beta.5` 的 `pa-tui` lib 测试有 5 处 `E0061`）。遇到这种情况，
+在干净的上游 worktree 上用同一命令复现一次，确认不是本 fork 引入的，再决定
+补实参还是跳过该测试目标；结论写进 [PATCHES.md](PATCHES.md) 的 rebase 记录。
+
+**不要用共享 `CARGO_TARGET_DIR` 做 A/B 对照**：两棵 worktree 会互相覆盖同名
+测试二进制，导致两边都"失败"的假象。对照时给每棵树单独的 `CARGO_TARGET_DIR`，
+或者先在一棵树上跑完再切另一棵。
 
 ## 6. 部署与回滚
 
@@ -390,12 +416,13 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 - 测试用假 provider 时，`openai-completions` 必须返回 SSE（`stream:true`），
   否则 CLI 报 `Provider dropped the response stream`。
 - `-p` 打印模式走 pa-core 的 SessionEngine，不经过 daemon 的
-  `agent_engine/turn/model.rs`；依赖该路径的修复（如空回复重试）对 `-p`
+  `agent_engine/turn/model.rs`；依赖该路径的修复（如子代理停滞通知）对 `-p`
   不生效。
 
 ## 8. 已知限制
 
-- 空回复自动重试仅覆盖 daemon/TUI 路径；`-p` 模式仍可能静默结束。
+- 空回复的判定与重试在上游的 daemon/TUI turn 路径里（`incomplete_reply`）；`-p` 模式
+  不经过它，仍可能以空回合静默结束。
 - 自定义主题从 `<agent_dir>/themes/<name>.json` 加载，仅支持
   `prime/dark/light` 三个内置名之外的 JSON 主题文件。
 - `clean-kernel-state` 只清理 `kernel-state.*` 文件，不删除会话与目录结构。
