@@ -165,13 +165,11 @@ git worktree remove --force ../pa-base-check
 
 1. 校验构建产物（记录 SHA256）；
 2. graceful shutdown，必要时强制结束残留 daemon；
-3. 备份现有二进制为 `prime-agent.exe.bak-<stamp>`；
-4. 幂等写入 `stopHook` / `updateGuard` 到 `<agent_dir>/settings.json`
-   （各留 `.bak-before-*`）；
-5. 安装新二进制并校验哈希；
-6. 同步随二进制分发的 runtime 负载与 skills（见下）；
-7. 同步安装目录的 `package.json`（及存在时的 `.prime-agent-install`）版本号；
-8. 运行 `--version` 验证。
+3. 幂等写入 `stopHook` / `updateGuard` 到 `<agent_dir>/settings.json`；
+4. 安装新二进制并校验哈希；
+5. 同步随二进制分发的 runtime 负载与 skills（见下）；
+6. 同步安装目录的 `package.json`（及存在时的 `.prime-agent-install`）版本号；
+7. 运行 `--version` 验证。
 
 **必须同步 runtime 负载**：内核 venv 是从 `<install-dir>/prime-agent-runtime`
 （以及 skills 目录）安装的。只换 `prime-agent.exe` 会让新二进制配旧
@@ -381,12 +379,9 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 本机 `-p` 还观察到过无输出挂起（20 秒内 stdout/stderr 全空），原因未查清，
 这也是一条别拿 `-p` 做验收的理由。
 
-约定：`<stamp>` 取 `<版本>+custom<N>`（build metadata，如 `0.10.1+custom.18`；
-备份文件名据此区分）。
-
 - 安装位置与启动器：由安装器决定；确保 PATH 上的 `prime-agent` 指向
   `<install-dir>`。
-- 回滚：把备份文件拷回 `<install-dir>/prime-agent.exe`。
+- 回滚：用仓库历史重建上一个要保留的 `+custom.N` 版本，再按 §6 重新部署。
 - `updateGuard` 已写入 `settings.json` 时，`/update` 与 `prime-agent update`
   会被拦截；该 guard 挡不住上游安装器被直接运行，也不应被移除——否则
   `/update` 会下载官方包覆盖定制构建。
