@@ -186,7 +186,7 @@ fn window_preserves_transcript_metadata_and_append_then_hydrate() {
     let warm = pa_core::session::window::WindowedSessionStore::open(&path)
         .unwrap()
         .unwrap();
-    assert!(warm.read_stats().cache_hit);
+    assert_eq!(warm.read_stats().cache_hit, cfg!(unix));
     assert!(window.has_thinking_level());
     assert_eq!(window.compaction_count(), full.compaction_count());
     window
@@ -260,7 +260,7 @@ fn captured_window_matches_full_transcript_and_stats() {
         let probe = pa_core::session::window::WindowedSessionStore::open(&path)
             .unwrap()
             .unwrap();
-        assert!(probe.read_stats().cache_hit);
+        assert_eq!(probe.read_stats().cache_hit, cfg!(unix));
         eprintln!("phase={phase} full={full_elapsed:?} open={elapsed:?} bytes={} jsonl_bytes={} ranges={:?} entries={}/{}", path.metadata().unwrap().len(), probe.read_stats().jsonl_bytes, probe.read_stats().jsonl_ranges, window.entries.len(), full.entries.len());
         if phase == "warm" {
             let original = std::fs::read(&path).unwrap();
@@ -273,9 +273,10 @@ fn captured_window_matches_full_transcript_and_stats() {
             let maintained = pa_core::session::window::WindowedSessionStore::open(&path)
                 .unwrap()
                 .unwrap();
-            assert!(
+            assert_eq!(
                 maintained.read_stats().cache_hit,
-                "resume append must maintain warm cache"
+                cfg!(unix),
+                "resume append cache state"
             );
         }
     }

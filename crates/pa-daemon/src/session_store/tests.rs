@@ -1016,7 +1016,6 @@ fn session_header_line_leads_with_the_type_tag() {
     assert!(line.starts_with("{\"type\":\"session\",\"version\":3,\"id\":\"abc\""));
 }
 
-#[cfg(unix)] // Windows uses the full reader rather than windowed hydration.
 #[test]
 fn hydrating_full_history_preserves_the_trace_controller() {
     let dir = temp_dir();

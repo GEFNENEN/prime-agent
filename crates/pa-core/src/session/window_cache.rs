@@ -43,8 +43,13 @@ impl Generation {
             ctime_ns: 0,
         }
     }
+    /// Only Unix supplies the inode identity this cache requires. Other
+    /// platforms get the tail walk but never serve or publish a snapshot.
+    pub(super) fn certifies() -> bool {
+        cfg!(unix)
+    }
     pub(super) fn valid(&self, file: &File, path: &Path) -> io::Result<bool> {
-        Ok(cfg!(unix)
+        Ok(Self::certifies()
             && *self == Self::of(&file.metadata()?)
             && *self == Self::of(&std::fs::metadata(path)?))
     }
@@ -106,6 +111,12 @@ fn live_snapshots() -> &'static Mutex<HashMap<PathBuf, Snapshot>> {
 }
 
 pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Option<Snapshot> {
+    // Windows has no stable inode identity (the std file-id accessors are
+    // still unstable), so it never reuses a snapshot: every open walks the
+    // tail. Keep the cached bytes out of the read stats there too.
+    if !cfg!(unix) {
+        return None;
+    }
     // Clone out of the guard before the staleness check: the `if let`
     // scrutinee guard would live through the block and self-deadlock on
     // the eviction re-lock.
@@ -138,6 +149,9 @@ pub(super) fn evict_live_snapshot(path: &Path) {
 }
 
 pub(super) fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
+    if !Generation::certifies() {
+        return Ok(());
+    }
     let temp = path.with_extension(format!("window-cache-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -219,6 +233,12 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
         return Ok(());
     }
     let generation = Generation::of(&file.metadata()?);
+    if !Generation::certifies() {
+        if let Ok(mut snapshots) = live_snapshots().lock() {
+            snapshots.remove(path);
+        }
+        return Ok(());
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
     };
