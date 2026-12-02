@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `e955fba08`（v0.10.7）
-版本：`0.10.7+custom.56`
-补丁数：**25**
+版本：`0.10.7+custom.57`
+补丁数：**26**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -33,3 +33,4 @@
 | 40 | feat | 恢复 Hindsight 记忆（隐藏 hook，见 `docs/hindsight-hook.md`） | `5a795d52a` |
 | 43 | feat | Hindsight 冷启动：后台 bank/页面/Git seed 与结构 survey | `7314c1529` |
 | 44 | fix | Hindsight 冷启动：既有会话按 trigger version 补跑一次 | `d0fb058f6` |
+| 45 | fix | Windows 启用会话窗口化尾部加载（原上游仅限 Unix） | `34de55ed2` |
