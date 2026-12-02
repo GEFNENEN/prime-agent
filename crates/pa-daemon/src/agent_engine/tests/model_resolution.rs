@@ -1493,4 +1493,3 @@ fn session_model_carries_the_target_headers() {
         Some("session-1")
     );
 }
-
