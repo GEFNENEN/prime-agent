@@ -234,7 +234,7 @@ impl WindowedSessionStore {
         // The generation certificate anchors on Unix inode metadata. A
         // platform without one still gets the tail walk, but never a cache.
         let mut file = std::fs::File::open(path)?;
-        let generation = Generation::of(&file.metadata()?);
+        let generation = Generation::of_file(&file)?;
         let size = file.metadata()?.len();
         let mut reads = WindowReadStats::default();
         if let Some(snapshot) = window_cache::load(path, &file, &mut reads) {
@@ -597,7 +597,7 @@ impl WindowedSessionStore {
         // Only a strong generation may certify a snapshot. When the platform
         // cannot supply one, the tail walk is still a valid window: it just
         // skips the disposable sidecar entirely.
-        if Generation::certifies() {
+        if generation.certifies() {
             if !generation.valid(&reader.file, path)? {
                 return Ok(None);
             }

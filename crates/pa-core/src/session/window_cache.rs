@@ -2,7 +2,9 @@
 use super::window::{WindowReadStats, WindowStats};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -16,10 +18,14 @@ pub(super) struct Generation {
     mtime_ns: i64,
     ctime: i64,
     ctime_ns: i64,
+    /// Windows `FILE_ID_INFO`: volume serial plus the 128-bit file id.
+    /// `None` on Unix and when Windows cannot supply a stable id.
+    #[serde(default)]
+    file_id: Option<[u8; 16]>,
 }
 impl Generation {
     #[cfg(unix)]
-    pub(super) fn of(meta: &Metadata) -> Self {
+    fn of_meta(meta: &Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             len: meta.len(),
@@ -29,30 +35,139 @@ impl Generation {
             mtime_ns: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_ns: meta.ctime_nsec(),
+            file_id: None,
         }
     }
-    #[cfg(not(unix))]
-    pub(super) fn of(meta: &Metadata) -> Self {
-        Self {
+    #[cfg(unix)]
+    pub(super) fn of_file(file: &File) -> io::Result<Self> {
+        Ok(Self::of_meta(&file.metadata()?))
+    }
+    #[cfg(unix)]
+    fn of_path(path: &Path) -> io::Result<Self> {
+        Ok(Self::of_meta(&std::fs::metadata(path)?))
+    }
+    #[cfg(windows)]
+    pub(super) fn of_file(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        let (dev, file_id) =
+            file_identity(file).map_or((0, None), |(volume, id)| (volume, Some(id)));
+        let (mtime, mtime_ns) = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |duration| {
+                (
+                    duration.as_secs() as i64,
+                    i64::from(duration.subsec_nanos()),
+                )
+            });
+        Ok(Self {
             len: meta.len(),
+            dev,
+            ino: 0,
+            mtime,
+            mtime_ns,
+            ctime: 0,
+            ctime_ns: 0,
+            file_id,
+        })
+    }
+    #[cfg(windows)]
+    fn of_path(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        Self::of_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    pub(super) fn of_file(file: &File) -> io::Result<Self> {
+        Ok(Self {
+            len: file.metadata()?.len(),
             dev: 0,
             ino: 0,
             mtime: 0,
             mtime_ns: 0,
             ctime: 0,
             ctime_ns: 0,
+            file_id: None,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn of_path(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            len: std::fs::metadata(path)?.len(),
+            dev: 0,
+            ino: 0,
+            mtime: 0,
+            mtime_ns: 0,
+            ctime: 0,
+            ctime_ns: 0,
+            file_id: None,
+        })
+    }
+    /// Whether this generation carries a strong file identity. Unix uses its
+    /// inode metadata; Windows uses the `FILE_ID_INFO` pair. A platform (or a
+    /// Windows filesystem) without one still gets the tail walk, never a cache.
+    pub(super) fn certifies(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            self.file_id.is_some()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
         }
     }
-    /// Only Unix supplies the inode identity this cache requires. Other
-    /// platforms get the tail walk but never serve or publish a snapshot.
-    pub(super) fn certifies() -> bool {
-        cfg!(unix)
-    }
     pub(super) fn valid(&self, file: &File, path: &Path) -> io::Result<bool> {
-        Ok(Self::certifies()
-            && *self == Self::of(&file.metadata()?)
-            && *self == Self::of(&std::fs::metadata(path)?))
+        if !self.certifies() {
+            return Ok(false);
+        }
+        if *self != Self::of_file(file)? {
+            return Ok(false);
+        }
+        Ok(*self == Self::of_path(path)?)
     }
+}
+
+/// The Windows file identity: `GetFileInformationByHandleEx(FileIdInfo)`.
+/// The 128-bit id distinguishes a replacement even when the volume serial,
+/// length, and write clock match; a failure falls back to no cache.
+#[cfg(windows)]
+fn file_identity(file: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let mut info = FileIdInfo {
+        volume_serial_number: 0,
+        file_id: [0; 16],
+    };
+    // SAFETY: the handle is live for `file`'s borrow, `info` is a correctly
+    // sized `FILE_ID_INFO`, and the class's buffer contract is satisfied.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    (ok != 0).then_some((info.volume_serial_number, info.file_id))
 }
 /// The snapshot format version: a sidecar serves only at exactly this
 /// version (any other version is rebuilt by the full walk). A served
@@ -111,12 +226,9 @@ fn live_snapshots() -> &'static Mutex<HashMap<PathBuf, Snapshot>> {
 }
 
 pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Option<Snapshot> {
-    // Windows has no stable inode identity (the std file-id accessors are
-    // still unstable), so it never reuses a snapshot: every open walks the
-    // tail. Keep the cached bytes out of the read stats there too.
-    if !cfg!(unix) {
-        return None;
-    }
+    // A snapshot without a certifying generation (an old sidecar, or a
+    // filesystem that cannot supply a Windows file id) is rejected by
+    // `Generation::valid` below instead of disabling every platform.
     // Clone out of the guard before the staleness check: the `if let`
     // scrutinee guard would live through the block and self-deadlock on
     // the eviction re-lock.
@@ -149,7 +261,7 @@ pub(super) fn evict_live_snapshot(path: &Path) {
 }
 
 pub(super) fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
-    if !Generation::certifies() {
+    if !snapshot.generation.certifies() {
         return Ok(());
     }
     let temp = path.with_extension(format!("window-cache-{}.tmp", uuid::Uuid::new_v4()));
@@ -232,8 +344,8 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
         }
         return Ok(());
     }
-    let generation = Generation::of(&file.metadata()?);
-    if !Generation::certifies() {
+    let generation = Generation::of_file(&file)?;
+    if !generation.certifies() {
         if let Ok(mut snapshots) = live_snapshots().lock() {
             snapshots.remove(path);
         }
