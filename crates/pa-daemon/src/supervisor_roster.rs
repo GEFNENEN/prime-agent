@@ -133,6 +133,7 @@ impl Supervisor {
                 resident.clear_identity_quarantine();
             }
         }
+        resident.merge_summary_overlay(&summary);
         self.push_roster_update(changed, removed_ids);
         response_success(Some(command_id), type_name, None)
     }
@@ -277,6 +278,7 @@ impl Supervisor {
             }
             (entry, swapped)
         };
+        resident.cache_summary(summary);
         self.push_roster_update(vec![entry.clone()], swapped);
         Some(entry)
     }

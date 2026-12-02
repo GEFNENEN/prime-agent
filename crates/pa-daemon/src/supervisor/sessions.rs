@@ -10,6 +10,12 @@ use super::{
 };
 use crate::session_scan::list_sessions_with;
 
+/// The default `list` (no saved rows) gives each resident this budget for a
+/// fresh summary; a missed budget serves its cached summary plus the latest
+/// roster delta, so one busy worker cannot hold the whole surface for the
+/// 5s `get_state` timeout. `all` and name checks keep `SUMMARY_TIMEOUT_MS`.
+const LIST_SUMMARY_TIMEOUT_MS: u64 = 150;
+
 /// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
 /// cross-create serializer for a same-name admission.
 struct CreateNameReservation {
@@ -465,7 +471,8 @@ impl Supervisor {
                     });
                 }
             }
-            let mut resident_summaries = self.worker_summaries(&residents).await;
+            let mut resident_summaries =
+                self.worker_summaries(&residents, SUMMARY_TIMEOUT_MS).await;
             let roots = match self.known_session_roots(dir, resident_files, false).await {
                 Ok(roots) => roots,
                 Err(error) => {
@@ -562,7 +569,8 @@ impl Supervisor {
         } else {
             // Live residents of this supervisor.
             let residents = self.registry.list().await;
-            self.worker_summaries(&residents).await
+            self.worker_summaries(&residents, LIST_SUMMARY_TIMEOUT_MS)
+                .await
         };
         response_success(
             Some(&command_id),
@@ -572,14 +580,20 @@ impl Supervisor {
     }
 
     /// One resident's live summary (`get_state`), with the recovering-row
-    /// fallback for an unreachable worker.
-    async fn worker_summary(self: &Arc<Self>, resident: &Arc<ResidentWorker>) -> Value {
+    /// fallback for an unreachable worker. A missed deadline serves the last
+    /// full summary overlaid with the latest roster delta instead of the
+    /// offline row, so a busy worker still reports its live activity.
+    async fn worker_summary(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        timeout_ms: u64,
+    ) -> Value {
         let response = self
             .route_command_typed(
                 resident,
                 "get_state",
                 json!({}),
-                SUMMARY_TIMEOUT_MS,
+                timeout_ms,
                 RouteAdmission::SupervisorInternal,
             )
             .await;
@@ -610,6 +624,7 @@ impl Supervisor {
                     self.usage_ledger.stamp(object, &file);
                 }
             }
+            resident.cache_summary(&summary);
             return summary;
         }
         let root_active_session_id = resident
@@ -622,32 +637,53 @@ impl Supervisor {
             .roster
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut summary = offline_summary(&resident.worker_id);
+        // A failed live pull loses freshness, not the last served session
+        // shape: the cached summary keeps `sessionActions` and the roster delta
+        // below refreshes activity, status, and identity.
+        let cached = resident.cached_summary().filter(|summary| {
+            summary
+                .get("activeSessionId")
+                .and_then(Value::as_str)
+                .is_none_or(|active| active == root_active_session_id)
+        });
+        let overlay_all = cached.is_some();
+        let mut summary = cached.unwrap_or_else(|| offline_summary(&resident.worker_id));
         // A failed live pull loses activity, not the supervisor's trusted family
         // binding. Never borrow identity from a row now owned by another worker.
+        // A cached summary also takes the roster's live activity and stream
+        // fields; without one, only the family binding the old fallback kept.
         if let Some(entry) = roster
             .by_active_session_id(&root_active_session_id)
             .filter(|entry| entry.worker_id.as_deref() == Some(resident.worker_id.as_str()))
         {
-            for key in [
-                "parentActiveSessionId",
-                "parentSessionId",
-                "parentSessionPath",
-                "sessionName",
-            ] {
-                if let Some(value) = entry.summary.get(key) {
-                    summary[key] = value.clone();
+            if let (Some(target), Value::Object(source)) = (summary.as_object_mut(), &entry.summary)
+            {
+                for (key, value) in source {
+                    let family_binding = matches!(
+                        key.as_str(),
+                        "parentActiveSessionId"
+                            | "parentSessionId"
+                            | "parentSessionPath"
+                            | "sessionName"
+                    );
+                    if overlay_all || family_binding {
+                        target.insert(key.clone(), value.clone());
+                    }
                 }
             }
         }
         summary
     }
 
-    async fn worker_summaries(self: &Arc<Self>, residents: &[Arc<ResidentWorker>]) -> Vec<Value> {
+    async fn worker_summaries(
+        self: &Arc<Self>,
+        residents: &[Arc<ResidentWorker>],
+        timeout_ms: u64,
+    ) -> Vec<Value> {
         join_all(
             residents
                 .iter()
-                .map(|resident| self.worker_summary(resident)),
+                .map(|resident| self.worker_summary(resident, timeout_ms)),
         )
         .await
     }
@@ -744,7 +780,10 @@ impl Supervisor {
         if name.trim().is_empty() {
             return Err(anyhow!("Session name cannot be empty"));
         }
-        for summary in self.worker_summaries(&self.registry.list().await).await {
+        for summary in self
+            .worker_summaries(&self.registry.list().await, SUMMARY_TIMEOUT_MS)
+            .await
+        {
             let session_name = summary
                 .get("sessionName")
                 .and_then(Value::as_str)
@@ -1099,7 +1138,9 @@ mod tests {
             .lock()
             .unwrap()
             .write_summary(binding.clone(), Some("sibling"), None);
-        let summary = supervisor.worker_summary(&resident).await;
+        let summary = supervisor
+            .worker_summary(&resident, SUMMARY_TIMEOUT_MS)
+            .await;
         let mut expected = offline_summary("sibling");
         expected["sessionName"] = binding["sessionName"].clone();
         expected["parentActiveSessionId"] = binding["parentActiveSessionId"].clone();
@@ -1113,7 +1154,9 @@ mod tests {
             .unwrap()
             .write_summary(binding, Some("replacement"), None);
         assert_eq!(
-            supervisor.worker_summary(&resident).await,
+            supervisor
+                .worker_summary(&resident, SUMMARY_TIMEOUT_MS)
+                .await,
             offline_summary("sibling")
         );
     }
@@ -1136,5 +1179,117 @@ mod tests {
             elapsed < std::time::Duration::from_millis(ROUTE_TIMEOUT_MS),
             "the name check waited {elapsed:?} behind one wedged resident"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_default_list_serves_cached_summaries_to_fifty_busy_workers() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let mut wedged = Vec::new();
+        for index in 0..50 {
+            let worker_id = format!("busy-{index}");
+            let resident = resident(
+                &worker_id,
+                Some(&dir.path().join(format!("{worker_id}.jsonl"))),
+            );
+            wedged.push(wedged_worker(&resident).await);
+            resident.cache_summary(&json!({
+                "id": worker_id,
+                "lifecycle": "live",
+                "activity": "working",
+                "isStreaming": true,
+                "sessionName": format!("busy-name-{index}"),
+                "sessionActions": { "queuedCount": 0, "steering": [], "followUps": [] },
+            }));
+            supervisor.registry.insert(resident).await;
+        }
+        // Accept each forwarded request without replying: every list sample
+        // exercises the 150ms budget, and the channel never backs up.
+        for mut requests in wedged.drain(..) {
+            tokio::spawn(async move { while requests.recv().await.is_some() {} });
+        }
+
+        let mut samples = Vec::new();
+        let mut last_response = None;
+        for sample in 0..20 {
+            let start = tokio::time::Instant::now();
+            let response = supervisor
+                .handle_list(
+                    format!("list-fast-{sample}"),
+                    "list".to_string(),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            samples.push(start.elapsed());
+            assert!(response.success, "sample {sample} failed");
+            last_response = Some(response);
+        }
+        samples.sort();
+        let p95 = samples[18];
+        println!(
+            "50 busy workers list virtual p95={p95:?} max={:?}",
+            samples[19]
+        );
+
+        let rows = last_response
+            .expect("a list sample")
+            .data
+            .expect("sessions data")
+            .get("sessions")
+            .and_then(Value::as_array)
+            .cloned()
+            .expect("session rows");
+        assert_eq!(rows.len(), 50);
+        for row in &rows {
+            assert_eq!(row.get("activity").and_then(Value::as_str), Some("working"));
+            assert_eq!(row.get("isStreaming").and_then(Value::as_bool), Some(true));
+            assert!(row.get("sessionActions").is_some());
+        }
+        assert!(
+            p95 < std::time::Duration::from_millis(250),
+            "one busy worker held the default list p95 at {p95:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_summary_overlays_the_live_roster_delta() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let cached = resident("cache-overlay", None);
+        cached.descriptor.lock().await.root_active_session_id = "cache-overlay".to_string();
+        let _wedged = wedged_worker(&cached).await;
+        cached.cache_summary(&json!({
+            "id": "cache-overlay",
+            "lifecycle": "live",
+            "activity": "idle",
+            "sessionName": "cached-name",
+            "streamingMessage": { "content": "not a list field" },
+            "diagnostics": [{ "detail": "not a list field" }],
+            "sessionActions": { "queuedCount": 1, "steering": [], "followUps": [] },
+        }));
+        supervisor.roster.lock().unwrap().write_summary(
+            json!({
+                "activeSessionId": "cache-overlay",
+                "id": "cache-overlay",
+                "lifecycle": "live",
+                "activity": "working",
+                "isStreaming": true,
+            }),
+            Some("cache-overlay"),
+            None,
+        );
+
+        let summary = supervisor
+            .worker_summary(&cached, LIST_SUMMARY_TIMEOUT_MS)
+            .await;
+
+        assert_eq!(summary["activity"], "working");
+        assert_eq!(summary["isStreaming"], true);
+        assert_eq!(summary["sessionName"], "cached-name");
+        assert_eq!(summary["sessionActions"]["queuedCount"], 1);
+        assert!(summary.get("streamingMessage").is_none());
+        assert!(summary.get("diagnostics").is_none());
     }
 }

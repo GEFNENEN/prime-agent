@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use futures::future::join_all;
 use serde_json::{json, Map, Value};
 
 use pa_core::cron::store::{AgentCronJobStore, HeartbeatManagementAction};
@@ -24,6 +25,10 @@ use crate::session_store::read_session_info;
 use crate::supervisor::{client_command_payload, Supervisor};
 
 const CATALOG_FORWARD_TIMEOUT_MS: u64 = 5000;
+/// Selector-less `heartbeats_list` asks every worker in parallel with this
+/// budget, then falls back to its last-good snapshot; the 5s timeout stays for
+/// single-worker mutations where a slow answer has no fallback.
+const CATALOG_FAST_TIMEOUT_MS: u64 = 150;
 
 /// One passive scheduled job: a job in the session-artifacts tree whose session has no live worker.
 #[derive(Clone)]
@@ -313,6 +318,22 @@ impl Supervisor {
         command: &DaemonCommand,
         client_id: &str,
     ) -> DaemonResponse {
+        self.forward_with_catalog_timeout_ms(
+            resident,
+            command,
+            client_id,
+            CATALOG_FORWARD_TIMEOUT_MS,
+        )
+        .await
+    }
+
+    async fn forward_with_catalog_timeout_ms(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        command: &DaemonCommand,
+        client_id: &str,
+        timeout_ms: u64,
+    ) -> DaemonResponse {
         match client_command_payload(command, client_id) {
             Ok((command_type, payload)) => {
                 match self
@@ -320,7 +341,7 @@ impl Supervisor {
                         resident,
                         command_type,
                         payload,
-                        CATALOG_FORWARD_TIMEOUT_MS,
+                        timeout_ms,
                         RouteAdmission::ClientRequest,
                     )
                     .await
@@ -442,9 +463,11 @@ impl Supervisor {
     }
 
     /// Selector-less `heartbeats_list`: merge every live worker's heartbeats with the
-    /// passive heartbeat jobs. Each worker serves its last-good snapshot when busy; a
-    /// worker with no usable snapshot fails the whole response, so the client keeps its
-    /// last catalog instead of reading a partial merge as an emptied one.
+    /// passive heartbeat jobs. Every worker is asked in parallel under a short budget;
+    /// a worker that misses it serves its last-good snapshot (even one a change made
+    /// stale), and a worker with no snapshot at all fails the whole response so the
+    /// client keeps its last catalog instead of reading a partial merge as an emptied
+    /// one. The change event keeps the client refreshing the stale slice.
     pub(crate) async fn handle_heartbeats_list_catalog(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -452,88 +475,35 @@ impl Supervisor {
         command_id: &str,
         type_name: &str,
     ) -> (Vec<Value>, bool) {
+        let workers = self.live_workers_in_creation_order().await;
+        let reads = join_all(
+            workers
+                .iter()
+                .map(|resident| self.heartbeats_from_resident(resident, command, client_id)),
+        )
+        .await;
         let mut heartbeats: Vec<Value> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut failed: Option<DaemonResponse> = None;
-        for resident in self.live_workers_in_creation_order().await {
-            // The generation this read captures: a stored snapshot is only fresh
-            // while its generation is current.
-            let generation = resident
-                .heartbeat_snapshot_generation
-                .load(Ordering::Relaxed);
-            // The supervisor serves the worker's own slice while its generation is
-            // current, so a `heartbeats_list` consults a worker at most once per generation.
-            let served_slice = {
-                let snapshot = resident.heartbeat_snapshot.lock().await;
-                snapshot
-                    .as_ref()
-                    .filter(|snapshot| {
-                        snapshot.generation
-                            == resident
-                                .heartbeat_snapshot_generation
-                                .load(Ordering::Relaxed)
-                    })
-                    .map(|snapshot| snapshot.rows.clone())
-            };
-            let list = if let Some(rows) = served_slice {
-                rows
-            } else {
-                let response = self
-                    .forward_with_catalog_timeout(&resident, command, client_id)
-                    .await;
-                // A success without a rows array is an empty catalog (a good
-                // snapshot), not a failure.
-                let list = if response.success {
-                    Some(
-                        response
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.get("heartbeats"))
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                } else {
-                    self.log_line(&format!(
-                        "Could not list heartbeats from a worker: {}",
-                        response.error.clone().unwrap_or_default()
-                    ));
-                    None
-                };
-                if let Some(list) = list {
-                    list
-                } else {
-                    let snapshot = resident.heartbeat_snapshot.lock().await;
-                    if let Some(snapshot) = snapshot.as_ref().filter(|snapshot| {
-                        snapshot.generation
-                            == resident
-                                .heartbeat_snapshot_generation
-                                .load(Ordering::Relaxed)
-                    }) {
-                        snapshot.rows.clone()
-                    } else {
-                        failed.get_or_insert(response);
-                        continue;
+        for read in reads {
+            match read {
+                Ok(list) => {
+                    for heartbeat in list {
+                        let Some(id) = heartbeat
+                            .get("job")
+                            .and_then(|job| job.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        else {
+                            continue;
+                        };
+                        if seen.insert(id) {
+                            heartbeats.push(heartbeat);
+                        }
                     }
                 }
-            };
-            // The stored snapshot carries the generation captured before the forward:
-            // an invalidation during the read makes the store land already stale, and an
-            // older in-flight read never replaces a newer stored snapshot.
-            resident
-                .store_heartbeat_snapshot(list.clone(), generation)
-                .await;
-            for heartbeat in list {
-                let Some(id) = heartbeat
-                    .get("job")
-                    .and_then(|job| job.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                if seen.insert(id) {
-                    heartbeats.push(heartbeat);
+                Err(response) => {
+                    failed.get_or_insert(*response);
                 }
             }
         }
@@ -566,6 +536,73 @@ impl Supervisor {
             ))],
             false,
         )
+    }
+
+    /// One worker's heartbeat slice: its fresh snapshot, else a short forward
+    /// with the last-good snapshot as the fallback. The generation is captured
+    /// before the forward; an invalidation during the read makes a successful
+    /// store land already stale, and an older in-flight read never replaces a
+    /// newer one. A miss falls back to the snapshot even when stale.
+    async fn heartbeats_from_resident(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        command: &DaemonCommand,
+        client_id: &str,
+    ) -> Result<Vec<Value>, Box<DaemonResponse>> {
+        let generation = resident
+            .heartbeat_snapshot_generation
+            .load(Ordering::Relaxed);
+        let served_slice = {
+            let snapshot = resident.heartbeat_snapshot.lock().await;
+            snapshot
+                .as_ref()
+                .filter(|snapshot| {
+                    snapshot.generation
+                        == resident
+                            .heartbeat_snapshot_generation
+                            .load(Ordering::Relaxed)
+                })
+                .map(|snapshot| snapshot.rows.clone())
+        };
+        if let Some(rows) = served_slice {
+            return Ok(rows);
+        }
+        let response = self
+            .forward_with_catalog_timeout_ms(resident, command, client_id, CATALOG_FAST_TIMEOUT_MS)
+            .await;
+        // A success without a rows array is an empty catalog (a good snapshot),
+        // not a failure.
+        let list = if response.success {
+            Some(
+                response
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("heartbeats"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else {
+            self.log_line(&format!(
+                "Could not list heartbeats from a worker: {}",
+                response.error.clone().unwrap_or_default()
+            ));
+            None
+        };
+        if let Some(list) = list {
+            resident
+                .store_heartbeat_snapshot(list.clone(), generation)
+                .await;
+            return Ok(list);
+        }
+        // A busy worker still has a last-good snapshot even when a change
+        // made its generation stale: serving it is the point of the short
+        // budget, and the change event keeps the client refreshing.
+        let snapshot = resident.heartbeat_snapshot.lock().await;
+        if let Some(snapshot) = snapshot.as_ref() {
+            return Ok(snapshot.rows.clone());
+        }
+        Err(Box::new(response))
     }
 
     /// `heartbeat_manage`: a passive job is managed against its durable store — no
@@ -1194,5 +1231,114 @@ mod tests {
             .await
             .expect("the warmup waiter never completed")
             .expect("the warmup task");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_worker_catalog_falls_back_to_its_snapshot_inside_the_fast_budget() {
+        use crate::backpressure::WORKER_INFLIGHT_CAPACITY;
+        use crate::registry::{ResidentWorker, WorkerRequest};
+        use pa_types::daemon::DaemonWorkerDescriptor;
+        use std::path::PathBuf;
+
+        fn resident(worker_id: &str) -> Arc<ResidentWorker> {
+            let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+                "version": 2,
+                "workerId": worker_id,
+                "pid": 0,
+                "socketPath": "/tmp/none.sock",
+                "recoveryJournalPath": "/tmp/none.jsonl",
+                "supervisorSocketPath": "/tmp/none.sock",
+                "authenticationToken": "test",
+                "rootActiveSessionId": "none",
+                "createdAt": "2026-09-26T00:00:00Z",
+                "updatedAt": "2026-09-26T00:00:00Z",
+                "lifecycle": "ready",
+                "createCommand": {},
+                "consecutiveFailures": 0,
+            }))
+            .expect("descriptor");
+            ResidentWorker::new(
+                worker_id.to_string(),
+                descriptor,
+                PathBuf::from("/tmp/none.descriptor.json"),
+            )
+        }
+
+        async fn wedged_worker(
+            resident: &Arc<ResidentWorker>,
+        ) -> tokio::sync::mpsc::Receiver<WorkerRequest> {
+            let (cmd_tx, cmd_rx) =
+                tokio::sync::mpsc::channel::<WorkerRequest>(WORKER_INFLIGHT_CAPACITY);
+            resident
+                .install_command_channel(resident.begin_connection(), cmd_tx)
+                .await;
+            cmd_rx
+        }
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(
+            Supervisor::new(crate::supervisor::SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let mut wedged = Vec::new();
+        for index in 0..50 {
+            let resident = resident(&format!("hb-busy-{index}"));
+            wedged.push(wedged_worker(&resident).await);
+            resident
+                .store_heartbeat_snapshot(
+                    vec![json!({"job": {"id": format!("heartbeat-{index}")}})],
+                    0,
+                )
+                .await;
+            // A change bumps the generation after the snapshot: the fast read
+            // forwards, times out, and must still serve the last-good rows.
+            resident
+                .heartbeat_snapshot_generation
+                .fetch_add(1, Ordering::Relaxed);
+            supervisor.registry.insert(resident).await;
+        }
+        for mut requests in wedged.drain(..) {
+            tokio::spawn(async move { while requests.recv().await.is_some() {} });
+        }
+
+        let command = DaemonCommand::HeartbeatsList {
+            id: Some("hearts-fast".to_string()),
+            active_session_id: None,
+            rest: Map::default(),
+        };
+        let mut samples = Vec::new();
+        let mut last_lines = None;
+        for sample in 0..20 {
+            let start = tokio::time::Instant::now();
+            let (lines, _) = supervisor
+                .handle_heartbeats_list_catalog(
+                    &command,
+                    "client",
+                    &format!("hearts-fast-{sample}"),
+                    "heartbeats_list",
+                )
+                .await;
+            samples.push(start.elapsed());
+            assert_eq!(lines[0]["success"], true, "sample {sample}");
+            last_lines = Some(lines);
+        }
+        samples.sort();
+        let p95 = samples[18];
+        println!(
+            "50 busy workers heartbeats_list virtual p95={p95:?} max={:?}",
+            samples[19]
+        );
+
+        let last = last_lines.expect("a catalog sample");
+        let heartbeats = last[0]["data"]["heartbeats"]
+            .as_array()
+            .expect("heartbeat rows");
+        assert_eq!(heartbeats.len(), 50);
+        assert!(
+            p95 < std::time::Duration::from_millis(250),
+            "a busy worker held the catalog p95 at {p95:?}"
+        );
     }
 }
