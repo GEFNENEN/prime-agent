@@ -543,6 +543,28 @@ impl RlmSpawnLedger {
         resolver.resolve(&recorded.to_string_lossy())
     }
 
+    /// Resolve several recorded paths through one artifact-index pass. A
+    /// family walk has many endpoints whose files moved or disappeared;
+    /// resolving them separately rebuilds the resolver's directory snapshot
+    /// once per endpoint, which is the dominant cost on Windows.
+    pub(crate) fn resolve_live_paths(
+        &self,
+        recorded: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, Option<PathBuf>>> {
+        self.seed_once()?;
+        let state = self.replay_cached()?;
+        let mut resolver = LivePathResolver::new(
+            self.agent_dir.clone(),
+            self.canonical_sessions_dir.clone(),
+            &state.artifact_index,
+        );
+        let mut resolved = HashMap::with_capacity(recorded.len());
+        for path in recorded {
+            resolved.insert(path.clone(), resolver.resolve(&path.to_string_lossy())?);
+        }
+        Ok(resolved)
+    }
+
     /// Seed and replay the ledger ahead of its first reader; a failed
     /// replay is left to that reader, which reports it.
     pub(crate) fn warm(&self) {

@@ -13,7 +13,9 @@ use crate::rlm_ledger::{
     read_legacy_registry, read_rlm_subagent_display, LegacyRlmSubagentEntry, RlmLedgerEdge,
     RlmSpawnLedger,
 };
-use crate::session_store::{read_session_info, SessionInfo};
+#[cfg(test)]
+use crate::session_store::read_session_info;
+use crate::session_store::{read_session_info_persisting, SessionInfo};
 
 /// Hydration metadata fields beyond the edge (prompt, model, node ids):
 /// display-grade, never topology.
@@ -93,7 +95,7 @@ pub fn walk_passive_rlm_children(
                 queue.push(child);
                 continue;
             }
-            let Some(info) = read_session_info(&child) else {
+            let Some(info) = read_session_info_persisting(&child) else {
                 continue;
             };
             let metadata = rlm_child_metadata(edge, &mut registry_cache);

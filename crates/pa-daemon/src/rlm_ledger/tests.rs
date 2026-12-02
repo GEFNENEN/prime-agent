@@ -404,6 +404,28 @@ fn moved_edge_paths_resolve_through_the_session_id() {
         "the child edge resolves to the migrated path"
     );
 
+    let recorded = vec![
+        PathBuf::from(recorded_parent),
+        PathBuf::from(recorded_child),
+        PathBuf::from("/missing/nowhere.jsonl"),
+    ];
+    let batch = ledger.resolve_live_paths(&recorded).unwrap();
+    for path in &recorded {
+        let batch_value = batch
+            .get(path)
+            .cloned()
+            .flatten()
+            .map(|path| crate::lease::canonical_session_path(&path));
+        let single_value = ledger
+            .resolve_live_path(path)
+            .unwrap()
+            .map(|path| crate::lease::canonical_session_path(&path));
+        assert_eq!(
+            batch_value, single_value,
+            "batch resolution agrees with the single-path resolver for {path:?}"
+        );
+    }
+
     fs::remove_file(&live_child).unwrap();
     assert!(ledger.live_edges().unwrap().is_empty());
     let raw = ledger.edges(false).unwrap();

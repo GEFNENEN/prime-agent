@@ -467,6 +467,20 @@ pub fn read_session_info(path: &Path) -> Option<SessionInfo> {
     read_session_info_from(&mut file, path).map(|(info, _)| info)
 }
 
+/// A catalog-style read that backfills the info sidecar after a cold fold.
+/// The lease holder's release and the saved-catalog scan use the same cache;
+/// the full roster's passive-child and usage-family walks reach files outside
+/// the catalog directory, so their first read persists the sidecar too and
+/// the next full list loads it instead of rescanning the transcript.
+pub(crate) fn read_session_info_persisting(path: &Path) -> Option<SessionInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    let (info, sidecar_behind) = read_session_info_from(&mut file, path)?;
+    if sidecar_behind {
+        info_sidecar::persist_info_sidecar(path);
+    }
+    Some(info)
+}
+
 /// [`read_session_info`] over an already-open handle: the roster gate shares
 /// one open with the fold (the gate reads the first line, the fold rewinds).
 /// The flag is true when no in-process state served and the persisted sidecar
@@ -553,11 +567,13 @@ pub(crate) fn read_session_info_from(
         })
     };
     let info = state.build_info(path, stats_mtime_ms, Some(&torn_tail))?;
-    // A concurrent append/replacement must never certify stale metadata;
-    // records without message timestamps never certify either.
+    // A concurrent append/replacement must never certify stale metadata.
+    // Unix also keeps its historical rule: a record without a message
+    // timestamp never certifies. Windows has a strong file id, so its row is
+    // stable without one and the usage reconcile can reuse it.
     let modified_ms = state.acc.last_activity_ms.unwrap_or(0);
-    if certifies
-        && modified_ms > 0
+    let cacheable = certifies && (cfg!(windows) || modified_ms > 0);
+    if cacheable
         && SessionInfoGeneration::from_file(file).is_ok_and(|current| current == generation)
         && SessionInfoGeneration::from_path(path).is_ok_and(|current| current == generation)
     {

@@ -1285,6 +1285,37 @@ fn a_windows_sidecar_rejects_a_replaced_file_and_a_missing_file_id() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A catalog-style read backfills the sidecar after a cold fold; the next
+/// process reads the sidecar instead of rescanning the transcript.
+#[test]
+fn a_persisting_read_backfills_the_sidecar() {
+    let dir = test_dir();
+    let path = dir.join("persisting.jsonl");
+    append_rows(
+        &path,
+        &[
+            json!({"type":"session","id":"sc","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"hi","timestamp":1_790_110_000_000_u64}}),
+        ],
+    );
+    let first = super::read_session_info_persisting(&path).unwrap();
+    assert_eq!(first.message_count, 1);
+    assert!(
+        path.with_extension("info-cache.json").is_file(),
+        "a catalog-style read persists the certified state"
+    );
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    let mut file = fs::File::open(&path).unwrap();
+    let (second, behind) = read_session_info_from(&mut file, &path).unwrap();
+    assert!(!behind, "the sidecar covers the whole transcript");
+    assert_eq!(second, first);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The single-writer premise: a fold by a process that does not hold the
 /// file's lease (the daemon catalog's cold read) never persists a sidecar.
 #[test]
