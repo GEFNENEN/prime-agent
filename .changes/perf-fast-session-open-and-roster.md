@@ -1,0 +1,1 @@
+- Made Windows reuse the windowed session cache and made the default session list and heartbeat catalog answer from cached state while a worker is busy.
