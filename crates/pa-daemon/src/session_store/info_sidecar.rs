@@ -66,6 +66,9 @@ pub(crate) fn persist_info_sidecar(path: &Path) {
     }) else {
         return;
     };
+    if !state.certifies() {
+        return;
+    }
     let temp = path.with_extension(format!("info-cache-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         // Buffered: the serialized state is megabytes of small map

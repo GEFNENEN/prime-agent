@@ -960,6 +960,7 @@ fn resume_tail_window_matches_the_rolling_reference() {
         mtime_ns: 0,
         ctime: 0,
         ctime_ns: 0,
+        file_id: None,
     });
     let mut reference = [b'\n'; SESSION_SCAN_RESUME_TAIL_BYTES];
     let rolling_reference = |tail: &mut [u8; SESSION_SCAN_RESUME_TAIL_BYTES], line: &[u8]| {

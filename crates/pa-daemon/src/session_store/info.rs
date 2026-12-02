@@ -7,6 +7,7 @@ use super::{
     fs, info_sidecar, list_sessions, normalize_state_status, Cow, Deserialize, HashMap, Path,
     PathBuf, Serialize, SessionHeader, Usage, Value,
 };
+use pa_core::platform::{file_change_time, file_identity};
 
 /// The durable metadata the daemon list surfaces for one session file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,10 @@ pub(super) struct SessionInfoGeneration {
     pub(super) mtime_ns: i64,
     pub(super) ctime: i64,
     pub(super) ctime_ns: i64,
+    /// Windows `FILE_ID_INFO`: volume serial rides `dev`, the 128-bit file id
+    /// rides here. `None` on Unix and when Windows cannot supply one.
+    #[serde(default)]
+    pub(super) file_id: Option<[u8; 16]>,
 }
 
 impl SessionInfoGeneration {
@@ -59,19 +64,103 @@ impl SessionInfoGeneration {
             mtime_ns: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_ns: meta.ctime_nsec(),
+            file_id: None,
         }
     }
 
-    #[cfg(not(unix))]
-    pub(super) fn from_metadata(meta: &fs::Metadata) -> Self {
-        Self {
-            len: meta.len(),
-            dev: 0,
-            ino: 0,
-            mtime: 0,
-            mtime_ns: 0,
-            ctime: 0,
-            ctime_ns: 0,
+    /// The real scan identity: Unix metadata, or a Windows handle with a
+    /// stable `FILE_ID_INFO` when the filesystem supplies one.
+    pub(super) fn from_file(file: &fs::File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::from_metadata(&file.metadata()?))
+        }
+        #[cfg(windows)]
+        {
+            let meta = file.metadata()?;
+            let (dev, file_id) = file_identity(file).map_or((0, None), |identity| {
+                (identity.volume_serial_number, Some(identity.file_id))
+            });
+            let (mtime, mtime_ns) = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((0, 0), |duration| {
+                    (
+                        duration.as_secs() as i64,
+                        i64::from(duration.subsec_nanos()),
+                    )
+                });
+            let (ctime, ctime_ns) = file_change_time(file).unwrap_or((0, 0));
+            Ok(Self {
+                len: meta.len(),
+                dev,
+                ino: 0,
+                mtime,
+                mtime_ns,
+                ctime,
+                ctime_ns,
+                file_id,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = file.metadata()?;
+            Ok(Self {
+                len: meta.len(),
+                dev: 0,
+                ino: 0,
+                mtime: 0,
+                mtime_ns: 0,
+                ctime: 0,
+                ctime_ns: 0,
+                file_id: None,
+            })
+        }
+    }
+
+    /// Re-open a path for the second half of the replacement check.
+    pub(super) fn from_path(path: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let file = fs::File::open(path)?;
+            Self::from_file(&file)
+        }
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&fs::metadata(path)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = fs::metadata(path)?;
+            Ok(Self {
+                len: meta.len(),
+                dev: 0,
+                ino: 0,
+                mtime: 0,
+                mtime_ns: 0,
+                ctime: 0,
+                ctime_ns: 0,
+                file_id: None,
+            })
+        }
+    }
+
+    /// Whether this generation carries a strong file identity. Unix uses its
+    /// inode metadata; Windows uses the `FILE_ID_INFO` pair. Without one the
+    /// scan still runs, but its state is never cached or persisted.
+    pub(super) fn certifies(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            self.file_id.is_some()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
         }
     }
 }
@@ -222,6 +311,12 @@ impl SessionScanState {
         }
     }
 
+    /// Whether this state's generation may be persisted or served by a
+    /// sidecar (Unix inode, or a Windows `FILE_ID_INFO` pair).
+    pub(super) fn certifies(&self) -> bool {
+        self.generation.certifies()
+    }
+
     /// The resume copy: the fold state travels, the derived info does not
     /// (the appended entries rebuild it).
     pub(super) fn clone_for_resume(&self) -> Self {
@@ -246,25 +341,25 @@ impl SessionScanState {
     }
 
     /// TS `seedRosterLedger`-side identity: the resume requires the same
-    /// file (dev/ino) with a grown-or-equal length (the grown-or-equal
-    /// length check itself lives at the call sites; this predicate is the
-    /// same-file part only).
-    // The unix arm reads `self.generation`; the not-unix arm carries no
-    // dev/ino identity at all, so it always answers false (every grown
-    // file rescans whole - see the arm's own comment).
-    #[cfg_attr(not(unix), allow(clippy::unused_self))]
-    fn same_file_identity(
-        &self,
-        #[cfg_attr(not(unix), allow(unused_variables))] generation: &SessionInfoGeneration,
-    ) -> bool {
+    /// file with a grown-or-equal length (the grown-or-equal length check
+    /// itself lives at the call sites; this predicate is the same-file part
+    /// only). Unix compares dev/ino; Windows compares the volume serial and
+    /// the 128-bit file id, so a replacement never resumes through the old
+    /// state.
+    fn same_file_identity(&self, generation: &SessionInfoGeneration) -> bool {
         #[cfg(unix)]
         {
             self.generation.dev == generation.dev && self.generation.ino == generation.ino
         }
-        // No dev/ino from std on this platform: every grown file rescans
-        // whole (TS always has dev/ino); an mtime identity would instead
-        // certify an in-place rewrite as a resume.
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.generation.dev == generation.dev
+                && self.generation.file_id.is_some()
+                && self.generation.file_id == generation.file_id
+        }
+        // A platform without a strong identity always rescans whole; an mtime
+        // identity would instead certify an in-place rewrite as a resume.
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = generation;
             false
@@ -381,19 +476,21 @@ pub(crate) fn read_session_info_from(
     file: &mut fs::File,
     path: &Path,
 ) -> Option<(SessionInfo, bool)> {
-    let generation = SessionInfoGeneration::from_metadata(&file.metadata().ok()?);
+    let generation = SessionInfoGeneration::from_file(file).ok()?;
+    let certifies = generation.certifies();
 
     // The unchanged case answers from the cache; the grown case resumes.
     let state = {
         let mut cache = session_info_cache().lock().ok()?;
         match cache.states.get(path) {
-            Some(cached) if cached.generation == generation => {
+            Some(cached) if certifies && cached.generation == generation => {
                 let info = cached.info.clone();
                 cache.touch(path);
                 return info.map(|info| (info, false));
             }
             Some(cached)
-                if cached.same_file_identity(&generation)
+                if certifies
+                    && cached.same_file_identity(&generation)
                     && generation.len > cached.generation.len =>
             {
                 if cached.prefix_intact(file) {
@@ -418,7 +515,12 @@ pub(crate) fn read_session_info_from(
             // and rebuilds the row, a grown same-inode file with an
             // intact prefix folds its appended entries, and anything
             // else is the cold scan the sidecar-less path always ran.
-            match info_sidecar::load(path) {
+            let sidecar = if certifies {
+                info_sidecar::load(path)
+            } else {
+                None
+            };
+            match sidecar {
                 Some(cached) if cached.generation == generation => (cached, false),
                 Some(cached)
                     if cached.same_file_identity(&generation)
@@ -454,19 +556,19 @@ pub(crate) fn read_session_info_from(
     // A concurrent append/replacement must never certify stale metadata;
     // records without message timestamps never certify either.
     let modified_ms = state.acc.last_activity_ms.unwrap_or(0);
-    if cfg!(unix)
+    if certifies
         && modified_ms > 0
-        && file
-            .metadata()
-            .is_ok_and(|meta| SessionInfoGeneration::from_metadata(&meta) == generation)
-        && fs::metadata(path)
-            .is_ok_and(|meta| SessionInfoGeneration::from_metadata(&meta) == generation)
+        && SessionInfoGeneration::from_file(file).is_ok_and(|current| current == generation)
+        && SessionInfoGeneration::from_path(path).is_ok_and(|current| current == generation)
     {
         state.generation = generation;
         state.info = Some(info.clone());
         if let Ok(mut cache) = session_info_cache().lock() {
             cache.store_state(path, state);
         }
+    } else if let Ok(mut cache) = session_info_cache().lock() {
+        // A state that no longer certifies must not be persisted later.
+        cache.drop_state(path);
     }
     Some((info, sidecar_behind))
 }
@@ -716,7 +818,7 @@ mod cache_tests {
         let prefix = format!("{assistant}\n{attribution}\n");
         fs::write(&path, &prefix).unwrap();
         let mut file = fs::File::open(&path).unwrap();
-        let generation = SessionInfoGeneration::from_metadata(&file.metadata().unwrap());
+        let generation = SessionInfoGeneration::from_file(&file).unwrap();
         let mut state = SessionScanState::fresh(generation);
         state
             .scan_from_cursor(&mut BufReader::new(&mut file), generation.len)
@@ -755,6 +857,7 @@ mod cache_tests {
             mtime_ns: 0,
             ctime: 0,
             ctime_ns: 0,
+            file_id: None,
         };
         let mut cache = SessionInfoScanCache::default();
         let old_path = Path::new("old.jsonl");

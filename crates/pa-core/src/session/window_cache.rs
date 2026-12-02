@@ -1,5 +1,6 @@
 //! Disposable, generation-certified session window snapshots.
 use super::window::{WindowReadStats, WindowStats};
+use crate::platform::file_identity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -49,8 +50,9 @@ impl Generation {
     #[cfg(windows)]
     pub(super) fn of_file(file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
-        let (dev, file_id) =
-            file_identity(file).map_or((0, None), |(volume, id)| (volume, Some(id)));
+        let (dev, file_id) = file_identity(file).map_or((0, None), |identity| {
+            (identity.volume_serial_number, Some(identity.file_id))
+        });
         let (mtime, mtime_ns) = meta
             .modified()
             .ok()
@@ -131,44 +133,6 @@ impl Generation {
     }
 }
 
-/// The Windows file identity: `GetFileInformationByHandleEx(FileIdInfo)`.
-/// The 128-bit id distinguishes a replacement even when the volume serial,
-/// length, and write clock match; a failure falls back to no cache.
-#[cfg(windows)]
-fn file_identity(file: &File) -> Option<(u64, [u8; 16])> {
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    struct FileIdInfo {
-        volume_serial_number: u64,
-        file_id: [u8; 16],
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut std::ffi::c_void,
-            class: i32,
-            info: *mut std::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
-    const FILE_ID_INFO_CLASS: i32 = 18;
-    let mut info = FileIdInfo {
-        volume_serial_number: 0,
-        file_id: [0; 16],
-    };
-    // SAFETY: the handle is live for `file`'s borrow, `info` is a correctly
-    // sized `FILE_ID_INFO`, and the class's buffer contract is satisfied.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FILE_ID_INFO_CLASS,
-            (&raw mut info).cast(),
-            std::mem::size_of::<FileIdInfo>() as u32,
-        )
-    };
-    (ok != 0).then_some((info.volume_serial_number, info.file_id))
-}
 /// The snapshot format version: a sidecar serves only at exactly this
 /// version (any other version is rebuilt by the full walk). A served
 /// snapshot's `WindowStats` already folds the child usage attributions and
