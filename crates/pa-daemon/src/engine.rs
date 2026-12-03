@@ -360,6 +360,13 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    /// The number of live kernel `bash()` handles for the session: ordinary
+    /// shell commands, excluding persistent shells (the kernel registry counts
+    /// those separately). Engines without a kernel report zero.
+    fn running_kernel_bash(&self) -> u32 {
+        0
+    }
+
     /// Apply a live model switch (the daemon `set_model` command, TS
     /// `session.setModel`): the selection merges over the current one and
     /// a built session's agent and provider stream follow the new model on

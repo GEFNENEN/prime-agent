@@ -76,6 +76,10 @@ pub struct SessionSummary {
     pub is_quota_parked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_bash_running: Option<bool>,
+    /// Live kernel `bash()` handles for this session: ordinary shell commands,
+    /// excluding persistent shells (those are listed separately).
+    #[serde(default)]
+    pub running_kernel_bash: u32,
     /// A streaming turn with tool calls in flight (TS `isRunningTools`: `isStreaming &&
     /// pendingToolCalls.size > 0`); drives the agents-view activity label's `running tools` state.
     #[serde(default)]

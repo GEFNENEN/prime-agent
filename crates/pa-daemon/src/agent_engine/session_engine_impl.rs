@@ -618,6 +618,15 @@ impl SessionEngine for AgentSessionEngine {
             .is_some_and(|children| children.has_running_children())
     }
 
+    fn running_kernel_bash(&self) -> u32 {
+        self.live_handles()
+            .and_then(|handles| handles.kernel_provisioner.upgrade())
+            .and_then(|provisioner| provisioner.manager())
+            .map_or(0, |manager| {
+                u32::try_from(manager.background_bash_handle_count()).unwrap_or(u32::MAX)
+            })
+    }
+
     /// `compact` over the hosted pa-core session: the session summarizes
     /// its own branch, persists the entry on its in-memory store, and
     /// rebuilds the loop context; the worker persists the durable entry.

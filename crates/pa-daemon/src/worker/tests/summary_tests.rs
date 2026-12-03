@@ -7,6 +7,7 @@ fn inputs() -> SummaryInputs {
         model: None,
         model_fallback_message: None,
         bash_running: false,
+        running_kernel_bash: 0,
         quota_parked: false,
         subagents_running: false,
         progress_note: None,
