@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `e955fba08`（v0.10.7）
-版本：`0.10.7+custom.58`
-补丁数：**30**
+版本：`0.10.7+custom.59`
+补丁数：**31**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -38,3 +38,4 @@
 | 47 | perf | 默认 list 与 heartbeats_list 对忙 worker 用缓存/快照快速返回 | `d241f3943` |
 | 48 | perf | Windows 会话信息 sidecar 用 `FILE_ID_INFO` 认证复用 | `c56ccd660` |
 | 49 | perf | 完整 list 为 passive children/usage family 复用信息 sidecar，并一次性解析迁移路径 | `dccdadbcb` |
+| 50 | feat | 会话摘要暴露运行中的普通 kernel bash 数（不含 persistent shell） | `f464bf8f0` |
