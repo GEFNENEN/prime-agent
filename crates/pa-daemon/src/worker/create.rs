@@ -759,6 +759,7 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     // mixed-version daemon must not route a scoped abort to a worker
     // that would read it as the full abort.
     capabilities.push("background_cell_abort".to_string());
+    capabilities.push("kernel_restart".to_string());
     capabilities
 }
 

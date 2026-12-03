@@ -1219,6 +1219,13 @@ impl SessionEngine {
             .await;
     }
 
+    /// Restart the kernel for an explicit user action. `keep_snapshot` keeps
+    /// the last saved namespace for the next boot; `false` drops it and arms
+    /// an empty next boot. Returns whether a kernel was running.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> bool {
+        self.provisioner.restart_kernel(keep_snapshot).await
+    }
+
     /// One factory activity over this session's live kernel: the `/factory`
     /// view's bridge lane (graph/status/watch/run/stop/resume, plus the
     /// machine library's list/graph reads, and the arming-free `peek`

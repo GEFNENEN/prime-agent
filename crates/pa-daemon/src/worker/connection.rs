@@ -636,6 +636,7 @@ impl Worker {
                     capabilities.push("direct_peer_transport".to_string());
                 }
                 capabilities.push("background_cell_abort".to_string());
+                capabilities.push("kernel_restart".to_string());
                 let success = response_success(
                     Some(request_id),
                     "worker_auth",

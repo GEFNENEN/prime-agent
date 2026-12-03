@@ -514,6 +514,18 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// `restart_kernel` (capability `kernel_restart`): restart this session's
+    /// Python kernel without restarting the daemon. `mode: "restore"` keeps the
+    /// last saved namespace for the next boot; `"reset"` drops it and boots empty.
+    RestartKernel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// `abort_and_send_queued` (schema 29, capability-gated in TS): abort the run and deliver the
     /// queued steering batch at the turn boundary (TS `AgentSession.abortAndSendQueued`).
     AbortAndSendQueued {

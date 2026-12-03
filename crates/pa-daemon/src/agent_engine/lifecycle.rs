@@ -876,6 +876,50 @@ impl AgentSessionEngine {
         self.selection.read().expect("model selection lock").clone()
     }
 
+    /// `rlm.restart_kernel`: schedule a kernel-only restart and answer before
+    /// the destructive stop. The kernel may be unable to run any cell, but a
+    /// responsive cell can still reach this handler; a hard-hung synchronous
+    /// cell cannot, so the UI command remains the guaranteed rescue.
+    fn register_restart_kernel_host_handler(&self, handlers: &mut HostRequestHandlers) {
+        let Some(weak) = self
+            .self_weak
+            .lock()
+            .expect("engine self-weak lock")
+            .clone()
+        else {
+            return;
+        };
+        handlers.register(
+            "restart_kernel",
+            pa_core::kernel::shared::host_handler(move |payload| {
+                let weak = weak.clone();
+                async move {
+                    let mode = payload
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("restore");
+                    let keep_snapshot = match mode {
+                        "restore" => true,
+                        "reset" => false,
+                        other => anyhow::bail!("unknown kernel restart mode: {other}"),
+                    };
+                    let mode = mode.to_string();
+                    let Some(engine) = weak.upgrade() else {
+                        anyhow::bail!("session engine is gone");
+                    };
+                    // The reply must reach the kernel before the kill; the
+                    // caller's cell may continue for this short window.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let _ = engine.restart_kernel(keep_snapshot).await;
+                    });
+                    Ok(serde_json::json!({ "scheduled": true, "mode": mode }))
+                }
+            }),
+        );
+    }
+
     /// Kernel host-request handlers for messaging and observation,
     /// routed through the supervisor link. `None` outside a daemon worker.
     fn extra_host_handlers(&self) -> Option<HostRequestHandlers> {
@@ -897,6 +941,7 @@ impl AgentSessionEngine {
         register_agent_message_host_handlers(Arc::clone(&sender), &mut handlers);
         register_agent_observe_host_handlers(observer, &mut handlers);
         self.register_kernel_notice_host_handlers(&mut handlers);
+        self.register_restart_kernel_host_handler(&mut handlers);
 
         // The stalled-run fallback: a subagent that exhausts its empty-reply
         // retries tells the parent, so the run does not just go idle with

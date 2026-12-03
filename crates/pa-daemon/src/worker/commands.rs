@@ -43,6 +43,7 @@ impl Worker {
             "steer" => self.handle_queue(payload, Lane::Steering),
             "follow_up" => self.handle_queue(payload, Lane::FollowUp),
             "abort" => self.handle_abort(payload),
+            "restart_kernel" => self.handle_restart_kernel(payload).await,
             "abort_and_send_queued" => self.handle_abort_and_send_queued(),
             "start_side_question" => {
                 if let Err(response) = self.require_created("start_side_question") {
@@ -399,6 +400,40 @@ impl Worker {
                 &format!("unknown abort scope: {unknown}"),
                 None,
             ),
+        }
+    }
+
+    async fn handle_restart_kernel(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("restart_kernel") {
+            return response;
+        }
+        let mode = payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("restore")
+            .to_string();
+        let keep_snapshot = match mode.as_str() {
+            "restore" => true,
+            "reset" => false,
+            other => {
+                return response_failure(
+                    None,
+                    "restart_kernel",
+                    &format!("unknown kernel restart mode: {other}"),
+                    None,
+                );
+            }
+        };
+        match self.engine.restart_kernel(keep_snapshot).await {
+            Ok(had_kernel) => response_success(
+                None,
+                "restart_kernel",
+                Some(json!({
+                    "mode": mode,
+                    "hadKernel": had_kernel,
+                })),
+            ),
+            Err(error) => response_failure(None, "restart_kernel", &error.to_string(), None),
         }
     }
 

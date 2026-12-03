@@ -1546,6 +1546,26 @@ impl SessionEngine for AgentSessionEngine {
             .is_some_and(|manager| manager.abort_detached_execution())
     }
 
+    /// Restart the kernel through the same provisioner the cell executor uses:
+    /// the Arc-cloned core session keeps reads free while the destructive
+    /// stop runs; the next cell boots lazily.
+    fn restart_kernel(
+        &self,
+        keep_snapshot: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let session = self.session.lock().await.clone();
+            match session {
+                Some(session) => {
+                    Ok::<bool, anyhow::Error>(session.restart_kernel(keep_snapshot).await)
+                }
+                None => Ok::<bool, anyhow::Error>(false),
+            }
+        })
+    }
+
     /// `set_steering_mode` / `set_follow_up_mode`: the queue delivery modes
     /// switch live — the slot feeds any later build, and the agent drains
     /// by the new mode from the next boundary.

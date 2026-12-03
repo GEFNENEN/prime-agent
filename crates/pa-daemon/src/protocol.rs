@@ -77,6 +77,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "agent_messages_resume",
     "agent_messages_clear",
     "abort",
+    "restart_kernel",
     "abort_and_send_queued",
     "start_side_question",
     "abort_side_question",
@@ -356,6 +357,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "acp_mcp_servers",
                 "abort_and_send_queued",
                 "background_cell_abort",
+                "kernel_restart",
                 "agent_roster",
                 "direct_peer_transport",
             ]
@@ -658,6 +660,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::Abort {
+            active_session_id, ..
+        }
+        | DaemonCommand::RestartKernel {
             active_session_id, ..
         }
         | DaemonCommand::AbortAndSendQueued {
@@ -984,6 +989,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AgentMessagesResume { .. } => "agent_messages_resume",
         DaemonCommand::AgentMessagesClear { .. } => "agent_messages_clear",
         DaemonCommand::Abort { .. } => "abort",
+        DaemonCommand::RestartKernel { .. } => "restart_kernel",
         DaemonCommand::AbortAndSendQueued { .. } => "abort_and_send_queued",
         DaemonCommand::StartSideQuestion { .. } => "start_side_question",
         DaemonCommand::AbortSideQuestion { .. } => "abort_side_question",

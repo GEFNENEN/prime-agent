@@ -235,6 +235,19 @@ def host_request_sync(request_type: str, payload: dict[str, Any] | None = None) 
     return _parse_host_reply(request_type, reply)
 
 
+async def restart_kernel(mode: str = "restore") -> dict[str, Any]:
+    """Restart this session's Python kernel without restarting the daemon.
+
+    ``mode="restore"`` keeps the last saved namespace for the next boot;
+    ``mode="reset"`` drops it and starts empty. The host answers before the
+    kernel stops, so a responsive cell can observe the scheduled restart; a
+    hard-hung synchronous cell cannot reach this function at all.
+    """
+    if mode not in ("restore", "reset"):
+        raise ValueError("mode must be 'restore' or 'reset'")
+    return await host_request("restart_kernel", {"mode": mode})
+
+
 def emit(data: dict[str, Any]) -> None:
     """Ship one display event (dict of MIME type -> JSON payload) to the host."""
     from . import repl
@@ -1106,6 +1119,7 @@ __all__ = [
     "persistent_shells",
     "progress_note",
     "rename",
+    "restart_kernel",
     "rlm",
     "spawn",
 ]

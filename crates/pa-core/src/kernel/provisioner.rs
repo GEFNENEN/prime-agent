@@ -191,6 +191,9 @@ struct ProvisionerInner {
     /// note. Set when the owner reboots over a defunct manager; taken by the
     /// tool layer.
     restart_note_pending: std::sync::atomic::AtomicBool,
+    /// A user-requested reset must not revive the saved namespace on the next
+    /// boot. Set before the kill; taken by the next successful boot.
+    skip_restore_next_boot: std::sync::atomic::AtomicBool,
 }
 
 impl IpythonKernelProvisioner {
@@ -209,6 +212,7 @@ impl IpythonKernelProvisioner {
                 notices: Mutex::new(()),
                 pending_detached_completions,
                 restart_note_pending: std::sync::atomic::AtomicBool::new(false),
+                skip_restore_next_boot: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -256,6 +260,43 @@ impl IpythonKernelProvisioner {
     #[must_use]
     pub fn pending_detached_completions(&self) -> usize {
         self.inner.pending_detached_completions.count()
+    }
+
+    /// Mark the next foreground result as a user-requested kernel restart.
+    pub fn note_kernel_restart(&self) {
+        self.inner
+            .restart_note_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Remove the saved namespace payload and manifest. Best-effort: the reset
+    /// also arms the skip-restore flag for the next boot.
+    pub fn clear_snapshot(&self) {
+        let Some(dir) = &self.inner.options.snapshot_dir else {
+            return;
+        };
+        for path in [snapshot_path_in(dir), manifest_path_in(dir)] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Restart the owned kernel now, without touching the session or its
+    /// transcript. `keep_snapshot` preserves the last saved namespace for the
+    /// next boot; `false` drops it and makes the next boot start empty.
+    /// Returns whether a kernel was running.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> bool {
+        let had_kernel = self.manager().is_some();
+        if !keep_snapshot {
+            self.inner
+                .skip_restore_next_boot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.kill_and_wait().await;
+        if !keep_snapshot {
+            self.clear_snapshot();
+        }
+        self.note_kernel_restart();
+        had_kernel
     }
 
     /// Whether the kernel restarted because its predecessor was retired for
@@ -677,11 +718,17 @@ async fn start_kernel_impl(
     // bootstrap then overwrites live handles (rlm, skills) on top of anything restored.
     let mut pending_restore: Option<RestoreResult> = None;
     let mut snapshot_existed = false;
+    // A reset set this before killing the old kernel: it must start empty even
+    // if deleting the saved file raced a snapshot write. Keep the flag across
+    // failed boots; only a successful boot consumes the reset.
+    let skip_restore = inner
+        .skip_restore_next_boot
+        .load(std::sync::atomic::Ordering::SeqCst);
     if let Some(dir) = &snapshot_dir {
-        snapshot_existed = snapshot_path_in(dir).exists();
-        boot.emit("Restoring Python state...").await;
-        let restore = manager.restore_state().await;
+        snapshot_existed = !skip_restore && snapshot_path_in(dir).exists();
         if snapshot_existed {
+            boot.emit("Restoring Python state...").await;
+            let restore = manager.restore_state().await;
             pending_restore = Some(restore.unwrap_or_default());
         }
     }
@@ -716,6 +763,11 @@ async fn start_kernel_impl(
             return Err(anyhow!("Kernel provisioner disposed during startup"));
         }
         Ok(bootstrap) if bootstrap.status == ExecuteStatus::Ok => {
+            if skip_restore {
+                inner
+                    .skip_restore_next_boot
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             if snapshot_existed {
                 // The just-restored namespace is fresh: the debounced
                 // auto-snapshot would rewrite identical content.
