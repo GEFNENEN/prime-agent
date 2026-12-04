@@ -1150,6 +1150,18 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Branch the session file at the entry's parent leaf without moving the
+    /// live worker; the caller opens the returned path as a separate session.
+    ForkPrepare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ForkPosition>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     NavigateTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

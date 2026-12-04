@@ -111,11 +111,12 @@ impl Supervisor {
         // other settings reads. The read stays fresh per connection, so a
         // `/factory on` toggle surfaces on the next client start.
         let agent_dir = self.options.agent_dir.clone();
-        let factory_capabilities = tokio::task::spawn_blocking(move || {
+        let mut factory_capabilities = tokio::task::spawn_blocking(move || {
             crate::factory_activity::advertised_server_capabilities(&agent_dir)
         })
         .await
         .map_err(|error| anyhow::anyhow!("the factory settings read failed: {error:#}"))?;
+        factory_capabilities.push("fork_prepare".to_string());
         let hello = DaemonOutbound::DaemonHello {
             socket_path: self.options.socket_path.to_string_lossy().to_string(),
             protocol: current_protocol_info(),

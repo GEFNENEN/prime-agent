@@ -135,6 +135,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "new_session",
     "switch_session",
     "fork",
+    "fork_prepare",
     "navigate_tree",
     "import_jsonl",
     "export_html",
@@ -852,6 +853,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::Fork {
             active_session_id, ..
         }
+        | DaemonCommand::ForkPrepare {
+            active_session_id, ..
+        }
         | DaemonCommand::NavigateTree {
             active_session_id, ..
         }
@@ -1063,6 +1067,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::NewSession { .. } => "new_session",
         DaemonCommand::SwitchSession { .. } => "switch_session",
         DaemonCommand::Fork { .. } => "fork",
+        DaemonCommand::ForkPrepare { .. } => "fork_prepare",
         DaemonCommand::NavigateTree { .. } => "navigate_tree",
         DaemonCommand::ImportJsonl { .. } => "import_jsonl",
         DaemonCommand::ExportHtml { .. } => "export_html",
