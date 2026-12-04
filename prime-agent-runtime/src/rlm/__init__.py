@@ -1065,6 +1065,14 @@ class _RLMNamespace:
     async def end_turn(self) -> dict[str, Any]:
         return await end_turn()
 
+    async def restart_kernel(self, mode: str = "restore") -> dict[str, Any]:
+        """Restart this session's Python kernel without restarting the daemon.
+
+        ``mode="restore"`` keeps the last saved namespace for the next boot;
+        ``mode="reset"`` drops it and the next boot starts empty.
+        """
+        return await restart_kernel(mode)
+
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
 
