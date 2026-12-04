@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `e955fba08`（v0.10.7）
-版本：`0.10.7+custom.60`
-补丁数：**32**
+版本：`0.10.7+custom.61`
+补丁数：**34**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -40,3 +40,5 @@
 | 49 | perf | 完整 list 为 passive children/usage family 复用信息 sidecar，并一次性解析迁移路径 | `dccdadbcb` |
 | 50 | feat | 会话摘要暴露运行中的普通 kernel bash 数（不含 persistent shell） | `f464bf8f0` |
 | 51 | feat | 内核重启支持 restore / reset 两种模式 | `42cf64c3f` |
+| 52 | fix | 内核重启的状态与快照生命周期确定化 | `4780816df` |
+| 53 | fix | 重启模式与快照状态如实上报（含审计记录） | `068d3dc1c` |
