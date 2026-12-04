@@ -158,6 +158,26 @@ pub trait SessionEngine: Send + Sync {
         })
     }
 
+    /// What a kernel restart would act on now: whether a kernel process is
+    /// actually running and whether a complete saved namespace is available.
+    /// Engines without a kernel report neither.
+    fn kernel_restart_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<pa_core::kernel::provisioner::KernelRestartStatus>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async {
+            Ok::<pa_core::kernel::provisioner::KernelRestartStatus, anyhow::Error>(
+                pa_core::kernel::provisioner::KernelRestartStatus::default(),
+            )
+        })
+    }
+
     /// Switch the queue delivery modes live: apply the persisted mode to
     /// the engine's agent-level queues too.
     fn set_queue_modes(&self, steering: Option<&str>, follow_up: Option<&str>) {

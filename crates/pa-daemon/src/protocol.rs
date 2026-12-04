@@ -78,6 +78,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "agent_messages_clear",
     "abort",
     "restart_kernel",
+    "kernel_restart_status",
     "abort_and_send_queued",
     "start_side_question",
     "abort_side_question",
@@ -665,6 +666,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::RestartKernel {
             active_session_id, ..
         }
+        | DaemonCommand::KernelRestartStatus {
+            active_session_id, ..
+        }
         | DaemonCommand::AbortAndSendQueued {
             active_session_id, ..
         }
@@ -990,6 +994,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AgentMessagesClear { .. } => "agent_messages_clear",
         DaemonCommand::Abort { .. } => "abort",
         DaemonCommand::RestartKernel { .. } => "restart_kernel",
+        DaemonCommand::KernelRestartStatus { .. } => "kernel_restart_status",
         DaemonCommand::AbortAndSendQueued { .. } => "abort_and_send_queued",
         DaemonCommand::StartSideQuestion { .. } => "start_side_question",
         DaemonCommand::AbortSideQuestion { .. } => "abort_side_question",
@@ -1114,6 +1119,27 @@ mod tests {
             assert!(pa_types::daemon::is_session_plane_daemon_command(kind));
         }
         assert!(default_server_capabilities().contains(&"kernel_bash_activity".to_string()));
+    }
+
+    #[test]
+    fn kernel_restart_status_is_a_session_read() {
+        let line = serde_json::json!({
+            "type": "command",
+            "id": "c1",
+            "protocol": current_protocol_info(),
+            "command": {"type": "kernel_restart_status", "activeSessionId": "session"},
+        })
+        .to_string();
+        let parsed = parse_daemon_command_line(&line).unwrap();
+        assert_eq!(command_type_name(&parsed.command), "kernel_restart_status");
+        assert_eq!(command_active_session_id(&parsed.command), Some("session"));
+        assert!(pa_types::daemon::is_session_plane_daemon_command(
+            "kernel_restart_status"
+        ));
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "kernel_restart_status"
+        ));
+        assert!(KNOWN_COMMAND_TYPES.contains(&"kernel_restart_status"));
     }
 
     #[test]

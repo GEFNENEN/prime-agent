@@ -914,6 +914,10 @@ impl AgentSessionEngine {
                     let Some(engine) = weak.upgrade() else {
                         anyhow::bail!("session engine is gone");
                     };
+                    // The facts are read before the teardown, so the scheduled
+                    // reply answers the question the agent asked: was a kernel
+                    // actually running, and did a saved namespace exist?
+                    let status = engine.kernel_restart_status().await?;
                     // The reply must reach the kernel before the kill, and the
                     // requesting foreground cell must settle so its tool result
                     // exists before the teardown. Backgrounded cells never delay
@@ -930,7 +934,12 @@ impl AgentSessionEngine {
                         }
                         let _ = engine.restart_kernel(keep_snapshot).await;
                     });
-                    Ok(serde_json::json!({ "scheduled": true, "mode": mode }))
+                    Ok(serde_json::json!({
+                        "scheduled": true,
+                        "mode": mode,
+                        "hadKernel": status.kernel_running,
+                        "hadSnapshot": status.snapshot_available,
+                    }))
                 }
             }),
         );

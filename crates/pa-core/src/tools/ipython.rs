@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::kernel::provisioner::{KernelRestartMode, KernelRestartNote};
 use crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS;
 
 mod diff;
@@ -171,12 +172,12 @@ pub trait IpythonKernelProvisioner: Send + Sync {
     /// Stop the backgrounded cell `cell_id` and resolve once it settled or
     /// its kernel was retired for ignoring the interrupt.
     fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>>;
-    /// Whether the kernel this provisioner serves restarted because a
-    /// forced stop retired its predecessor (a cell that ignored its stop
-    /// interrupt); reading takes the note, so exactly one foreground
-    /// result reports the restart.
-    fn take_kernel_restart_note(&self) -> bool {
-        false
+    /// The restart the kernel this provisioner serves went through — an
+    /// explicit restart that tore a running kernel down, or a forced stop
+    /// that retired its predecessor. Reading takes the note, so exactly one
+    /// foreground result reports the restart.
+    fn take_kernel_restart_note(&self) -> Option<KernelRestartNote> {
+        None
     }
 
     /// The session's own cell time limit in milliseconds, when it arms one
@@ -205,8 +206,35 @@ pub enum CellStop {
     KernelRetired,
 }
 
-pub fn kernel_restart_notice() -> &'static str {
-    "<ipython_kernel_reset>\nThe Python kernel was restarted. Variables, imports, async tasks, and open resources from before the restart may be gone; recreate them before using them.\n</ipython_kernel_reset>"
+/// The model-facing restart note: name the mode and the snapshot truth, then
+/// what the kernel loss means for the namespace.
+pub fn kernel_restart_notice(note: KernelRestartNote) -> String {
+    let outcome = match note.mode {
+        KernelRestartMode::Restore if note.snapshot_available => {
+            "The Python kernel was restarted; the last saved namespace was available for this boot."
+        }
+        KernelRestartMode::Restore => {
+            "The Python kernel was restarted and started empty; no saved namespace was available."
+        }
+        KernelRestartMode::Reset if note.had_snapshot && note.discard_failed => {
+            "The Python kernel was reset and started empty; the saved namespace could not be deleted and is blocked from reviving."
+        }
+        KernelRestartMode::Reset if note.had_snapshot => {
+            "The Python kernel was reset and started empty; the saved namespace was discarded."
+        }
+        KernelRestartMode::Reset => {
+            "The Python kernel was reset and started empty; no saved namespace existed to discard."
+        }
+    };
+    let lost = match note.mode {
+        KernelRestartMode::Reset => {
+            "Variables, imports, async tasks, and open resources from before the restart are gone."
+        }
+        KernelRestartMode::Restore => {
+            "Variables, imports, async tasks, and open resources from before the restart may be gone; recreate them before using them."
+        }
+    };
+    format!("<ipython_kernel_reset>\n{outcome} {lost}\n</ipython_kernel_reset>")
 }
 
 // Tool definition
@@ -390,13 +418,13 @@ async fn execute_cell(
     report_startup_progress: BootstrapProgressHandler,
     code: &str,
     execute: KernelExecuteOptions<'_>,
-) -> anyhow::Result<(ExecuteResult, bool)> {
+) -> anyhow::Result<(ExecuteResult, Option<KernelRestartNote>)> {
     let manager = provisioner
         .ensure(Some(report_startup_progress), execute.signal.clone())
         .await?;
     let result = manager.execute(code, execute).await?;
-    // A forced-stop retirement (an ignored cancel interrupt) revived a fresh
-    // kernel under this call: the note rides this foreground result, once.
+    // An explicit restart (or a forced-stop retirement) revived a fresh kernel
+    // under this call: the note rides this foreground result, once.
     Ok((result, provisioner.take_kernel_restart_note()))
 }
 
@@ -512,14 +540,16 @@ pub async fn execute_ipython(
 
     // The full context chain, not just the outermost layer: a bare top-level
     // message hides the actual cause of kernel failures.
-    let (r, kernel_restarted) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    let (r, kernel_restart) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    let kernel_restarted = kernel_restart.is_some();
 
     let mut text = format_execute_text(&r, r.background_output.as_deref());
-    if kernel_restarted {
+    if let Some(note) = kernel_restart {
+        let notice = kernel_restart_notice(note);
         text = if text.is_empty() {
-            kernel_restart_notice().to_string()
+            notice
         } else {
-            format!("{}\n\n{}", kernel_restart_notice(), text)
+            format!("{notice}\n\n{text}")
         };
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
@@ -544,6 +574,14 @@ pub async fn execute_ipython(
         "status": status,
         "kernelRestarted": kernel_restarted,
     });
+    if let Some(note) = kernel_restart {
+        details["kernelRestart"] = json!({
+            "mode": note.mode.as_str(),
+            // A note exists only when a running kernel was torn down.
+            "hadKernel": true,
+            "hadSnapshot": note.had_snapshot,
+        });
+    }
     if let Some(duration) = r.duration_ms {
         details["durationMs"] = json!(duration);
     }
@@ -653,6 +691,55 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn restart_note(
+        mode: KernelRestartMode,
+        had_snapshot: bool,
+        snapshot_available: bool,
+        discard_failed: bool,
+    ) -> KernelRestartNote {
+        KernelRestartNote {
+            mode,
+            had_snapshot,
+            snapshot_available,
+            discard_failed,
+        }
+    }
+
+    #[test]
+    fn restart_notice_names_the_mode_and_snapshot_truth() {
+        let reset_with_snapshot =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, true, false, false));
+        assert!(reset_with_snapshot.contains("the saved namespace was discarded"));
+        assert!(reset_with_snapshot.contains("from before the restart are gone"));
+
+        let reset_without_snapshot =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, false, false, false));
+        assert!(reset_without_snapshot.contains("no saved namespace existed to discard"));
+        assert!(!reset_without_snapshot.contains("was discarded"));
+
+        let restore =
+            kernel_restart_notice(restart_note(KernelRestartMode::Restore, false, true, false));
+        assert!(restore.contains("the last saved namespace was available for this boot"));
+        assert!(!restore.contains("started empty"));
+
+        let restore_empty = kernel_restart_notice(restart_note(
+            KernelRestartMode::Restore,
+            false,
+            false,
+            false,
+        ));
+        assert!(restore_empty.contains("started empty"));
+        assert!(restore_empty.contains("no saved namespace was available"));
+    }
+
+    #[test]
+    fn a_failed_discard_is_not_reported_as_discarded() {
+        let notice =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, true, false, true));
+        assert!(notice.contains("could not be deleted"));
+        assert!(!notice.contains("was discarded"));
+    }
 
     #[test]
     fn timeout_arg_is_clamped_to_the_allowed_range() {

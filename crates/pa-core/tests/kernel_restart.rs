@@ -19,7 +19,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pa_core::kernel::provisioner::{IpythonKernelProvisioner, IpythonKernelProvisionerOptions};
+use pa_core::kernel::provisioner::{
+    IpythonKernelProvisioner, IpythonKernelProvisionerOptions, KernelRestartMode,
+};
 use pa_core::kernel::shared::{ExecuteOptions, ExecuteStatus, KernelShutdownOptions};
 use pa_core::kernel::state_snapshot::{snapshot_available_in, snapshot_path_in};
 
@@ -165,6 +167,99 @@ async fn a_restart_during_a_capture_restores_a_complete_snapshot() {
 
     let revived = provisioner.ensure(None, None).await.unwrap();
     assert_eq!(value(&revived, "marker").await.as_deref(), Some("432"));
+}
+
+/// A restart with no kernel running has nothing to report: `hadKernel` is
+/// false, no note is armed for the next cell, and a fresh session also reports
+/// no saved namespace.
+#[tokio::test]
+async fn a_restart_with_no_running_kernel_arms_no_note() {
+    let Some(python) = kernel_python() else {
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let provisioner = provisioner(dir.path(), python);
+    let status = provisioner.restart_status();
+    assert!(!status.kernel_running, "no kernel was ever started");
+    assert!(!status.snapshot_available, "nothing was saved");
+
+    let outcome = provisioner.restart_kernel(true).await;
+    assert!(!outcome.had_kernel, "no kernel was actually running");
+    assert!(!outcome.had_snapshot, "no saved namespace existed");
+    assert!(
+        provisioner.take_kernel_restart_note().is_none(),
+        "a restart with no kernel must not attach a restart note"
+    );
+}
+
+/// A restart that tears a running kernel down reports the kernel, the mode,
+/// and the snapshot fact captured before the restart; the note is taken once.
+#[tokio::test]
+async fn a_running_restart_reports_the_mode_and_kernel_facts() {
+    let Some(python) = kernel_python() else {
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let provisioner = provisioner(dir.path(), python);
+    let first = provisioner.ensure(None, None).await.unwrap();
+    run_cell(&first, "marker = 434").await;
+    let status = provisioner.restart_status();
+    assert!(status.kernel_running, "the boot completed");
+
+    let outcome = provisioner.restart_kernel(true).await;
+    assert!(outcome.had_kernel, "a running kernel was torn down");
+    assert!(
+        outcome.snapshot_available,
+        "the restore flush kept a complete snapshot"
+    );
+    let note = provisioner
+        .take_kernel_restart_note()
+        .expect("the torn-down kernel is reported to the next cell");
+    assert_eq!(note.mode, KernelRestartMode::Restore);
+    assert_eq!(note.had_snapshot, outcome.had_snapshot);
+    assert_eq!(note.snapshot_available, outcome.snapshot_available);
+    assert!(
+        provisioner.take_kernel_restart_note().is_none(),
+        "the note is taken exactly once"
+    );
+}
+
+/// No kernel but a saved namespace: the restart is still available, reports no
+/// kernel and a snapshot, and arms no note because nothing was torn down.
+#[tokio::test]
+async fn no_kernel_but_a_snapshot_reports_both_facts_without_a_note() {
+    let Some(python) = kernel_python() else {
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let provisioner = provisioner(dir.path(), python);
+    let first = provisioner.ensure(None, None).await.unwrap();
+    run_cell(&first, "marker = 435").await;
+    provisioner
+        .stop_kernel(Some(KernelShutdownOptions {
+            snapshot: true,
+            drain_host_requests: true,
+        }))
+        .await;
+
+    let status = provisioner.restart_status();
+    assert!(!status.kernel_running);
+    assert!(
+        status.snapshot_available,
+        "the stopped kernel saved a namespace"
+    );
+
+    let outcome = provisioner.restart_kernel(true).await;
+    assert!(!outcome.had_kernel);
+    assert!(
+        outcome.had_snapshot,
+        "a saved namespace existed at the request"
+    );
+    assert!(
+        outcome.snapshot_available,
+        "the saved namespace is still restorable"
+    );
+    assert!(provisioner.take_kernel_restart_note().is_none());
 }
 
 /// Staged snapshot temps are a killed writer's leftovers: a boot and a reset

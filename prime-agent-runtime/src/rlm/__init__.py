@@ -240,10 +240,13 @@ async def restart_kernel(mode: str = "restore") -> dict[str, Any]:
 
     ``mode="restore"`` keeps the last saved namespace for the next boot;
     ``mode="reset"`` drops it and the next boot starts empty. The host answers
-    ``{"scheduled": true, "mode": ...}`` before the kernel stops, and runs the
-    restart once this cell settles, so the cell's output reaches the model
-    before the teardown. A hard-hung synchronous cell cannot reach this
-    function at all.
+    ``{"scheduled": true, "mode": ..., "hadKernel": ..., "hadSnapshot": ...}``
+    before the kernel stops: ``hadKernel`` is a kernel process that was really
+    running (not a starting one), and ``hadSnapshot`` is whether a complete
+    saved namespace existed at the request. No restart note is attached to the
+    next cell when no kernel was running. The restart runs once this cell
+    settles, so the cell's output reaches the model before the teardown. A
+    hard-hung synchronous cell cannot reach this function at all.
     """
     if mode not in ("restore", "reset"):
         raise ValueError("mode must be 'restore' or 'reset'")

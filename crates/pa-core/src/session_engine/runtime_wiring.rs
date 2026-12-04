@@ -417,7 +417,7 @@ impl IpythonKernelProvisioner for KernelProvisioner {
         })
     }
 
-    fn take_kernel_restart_note(&self) -> bool {
+    fn take_kernel_restart_note(&self) -> Option<crate::kernel::provisioner::KernelRestartNote> {
         self.take_kernel_restart_note()
     }
 

@@ -27,6 +27,7 @@ mod image_gate;
 pub mod image_model_routing;
 pub mod inbox;
 pub mod ipython_state;
+pub mod kernel_restart_audit;
 pub mod late_sent_messages;
 pub mod messages;
 pub mod model_resolution_notice;

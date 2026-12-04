@@ -1569,6 +1569,28 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
+    /// What a restart would act on right now, read from the same core session
+    /// the restart uses. A session that is not built yet has no kernel and no
+    /// namespace.
+    fn kernel_restart_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<pa_core::kernel::provisioner::KernelRestartStatus>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let session = self.session.lock().await.clone();
+            Ok(session.map_or_else(
+                pa_core::kernel::provisioner::KernelRestartStatus::default,
+                |session| session.kernel_restart_status(),
+            ))
+        })
+    }
+
     /// `set_steering_mode` / `set_follow_up_mode`: the queue delivery modes
     /// switch live — the slot feeds any later build, and the agent drains
     /// by the new mode from the next boundary.

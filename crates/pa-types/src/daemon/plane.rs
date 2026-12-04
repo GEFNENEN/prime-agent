@@ -31,6 +31,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "resume_queue"
         | "abort"
         | "restart_kernel"
+        | "kernel_restart_status"
         | "abort_and_send_queued"
         | "start_side_question"
         | "abort_side_question"
@@ -152,6 +153,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_system_prompt",
     "get_rlm_max_depth_status",
     "get_tool_definition",
+    "kernel_restart_status",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.
@@ -191,6 +193,7 @@ mod tests {
             "get_state",
             "get_last_assistant_text",
             "start_side_question",
+            "kernel_restart_status",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
@@ -225,6 +228,7 @@ mod tests {
             "wait_for_idle",
             "heartbeats_list",
             "get_last_assistant_text",
+            "kernel_restart_status",
         ] {
             assert!(!is_daemon_mutating_command(read_only), "{read_only}");
         }

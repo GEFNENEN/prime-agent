@@ -44,6 +44,7 @@ impl Worker {
             "follow_up" => self.handle_queue(payload, Lane::FollowUp),
             "abort" => self.handle_abort(payload),
             "restart_kernel" => self.handle_restart_kernel(payload).await,
+            "kernel_restart_status" => self.handle_kernel_restart_status().await,
             "abort_and_send_queued" => self.handle_abort_and_send_queued(),
             "start_side_question" => {
                 if let Err(response) = self.require_created("start_side_question") {
@@ -442,11 +443,31 @@ impl Worker {
                     Some(json!({
                         "mode": mode,
                         "hadKernel": outcome.had_kernel,
+                        "hadSnapshot": outcome.had_snapshot,
                         "snapshotAvailable": outcome.snapshot_available,
                     })),
                 )
             }
             Err(error) => response_failure(None, "restart_kernel", &error.to_string(), None),
+        }
+    }
+
+    /// `kernel_restart_status`: what a restart would act on right now. Read
+    /// only; the UI explains the action instead of guessing at it.
+    async fn handle_kernel_restart_status(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("kernel_restart_status") {
+            return response;
+        }
+        match self.engine.kernel_restart_status().await {
+            Ok(status) => response_success(
+                None,
+                "kernel_restart_status",
+                Some(json!({
+                    "kernelRunning": status.kernel_running,
+                    "snapshotAvailable": status.snapshot_available,
+                })),
+            ),
+            Err(error) => response_failure(None, "kernel_restart_status", &error.to_string(), None),
         }
     }
 

@@ -10,6 +10,7 @@ use pa_agent::stream::StreamFn;
 use pa_agent::types::{Model, ThinkingLevel};
 use pa_types::ai::PYTHON_TOOL_NAME;
 
+use crate::kernel::provisioner::{KernelRestartMode, KernelRestartOutcome, KernelRestartStatus};
 use crate::resources::{load_resources, ResourceLoaderOptions};
 use crate::session::manager::SessionManager;
 use crate::skills::PromptTemplate;
@@ -1222,12 +1223,37 @@ impl SessionEngine {
     /// Restart the kernel for an explicit user action. `keep_snapshot` keeps
     /// the last saved namespace for the next boot; `false` drops it and arms
     /// an empty next boot. The outcome names what the next boot can restore
-    /// and any failed discard.
-    pub async fn restart_kernel(
-        &self,
-        keep_snapshot: bool,
-    ) -> crate::kernel::provisioner::KernelRestartOutcome {
-        self.provisioner.restart_kernel(keep_snapshot).await
+    /// and any failed discard, and every call appends one audit row.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> KernelRestartOutcome {
+        let mode = if keep_snapshot {
+            KernelRestartMode::Restore
+        } else {
+            KernelRestartMode::Reset
+        };
+        let outcome = self.provisioner.restart_kernel(keep_snapshot).await;
+        // One durable audit row per restart. A failed write is logged and
+        // never fails the restart itself: the kernel is already torn down.
+        let data = super::kernel_restart_audit::audit_data(mode, &outcome);
+        let (_, error) = self
+            .session
+            .shared_persistence()
+            .lock()
+            .await
+            .append_custom_entry_retained(
+                super::kernel_restart_audit::KERNEL_RESTART_AUDIT_CUSTOM_TYPE,
+                Some(data),
+            );
+        if let Some(error) = error {
+            tracing::warn!(%error, "the kernel restart audit row could not be written");
+        }
+        outcome
+    }
+
+    /// What a restart would act on now: a live kernel process and a complete
+    /// saved namespace, without changing either.
+    #[must_use]
+    pub fn kernel_restart_status(&self) -> KernelRestartStatus {
+        self.provisioner.restart_status()
     }
 
     /// One factory activity over this session's live kernel: the `/factory`

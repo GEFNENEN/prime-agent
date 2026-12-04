@@ -94,11 +94,53 @@ pub enum KernelBootstrapOutcome {
     Error,
 }
 
+/// The restart choice a caller made: keep the saved namespace for the next
+/// boot, or discard it and start empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelRestartMode {
+    Restore,
+    Reset,
+}
+
+impl KernelRestartMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// What the next foreground kernel result says about the restart that
+/// replaced the kernel it runs on. Taken exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelRestartNote {
+    pub mode: KernelRestartMode,
+    /// A complete saved namespace existed when the restart was requested.
+    pub had_snapshot: bool,
+    /// A complete saved namespace is available for the boot the note reports.
+    pub snapshot_available: bool,
+    /// A reset could not delete the saved namespace.
+    pub discard_failed: bool,
+}
+
+/// What a restart would act on right now: a live kernel process and a
+/// complete saved namespace. `kernel_running` is the process lifecycle, not a
+/// merely created manager or an in-progress start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelRestartStatus {
+    pub kernel_running: bool,
+    pub snapshot_available: bool,
+}
+
 /// What one kernel restart performed, and what the next boot can restore.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelRestartOutcome {
     /// A kernel was running when the restart was requested.
     pub had_kernel: bool,
+    /// A complete saved namespace existed when the restart was requested.
+    pub had_snapshot: bool,
     /// A complete saved namespace is available for the next boot.
     pub snapshot_available: bool,
     /// A reset could not delete the saved namespace. Its tombstone keeps the
@@ -200,14 +242,29 @@ struct ProvisionerInner {
     /// admission: shared with every manager this provisioner creates, so a
     /// replacement manager cannot hide an older pending notice.
     pending_detached_completions: Arc<crate::kernel::shared::PendingDetachedCompletions>,
-    /// The previous manager was retired because its cell ignored a stop
-    /// interrupt: the next foreground result must carry the kernel-restart
-    /// note. Set when the owner reboots over a defunct manager; taken by the
-    /// tool layer.
-    restart_note_pending: std::sync::atomic::AtomicBool,
+    /// The restart the next foreground result must report: an explicit
+    /// restart that tore a running kernel down, or a replacement boot over a
+    /// manager retired for an ignored stop interrupt. Taken exactly once by
+    /// the tool layer; a restart with no running kernel leaves it empty.
+    restart_note: Mutex<Option<KernelRestartNote>>,
     /// A user-requested reset must not revive the saved namespace on the next
     /// boot. Set before the kill; taken by the next successful boot.
     skip_restore_next_boot: std::sync::atomic::AtomicBool,
+}
+
+impl ProvisionerInner {
+    /// Whether a complete saved namespace is on disk for a next boot.
+    fn snapshot_available(&self) -> bool {
+        self.options
+            .snapshot_dir
+            .as_ref()
+            .is_some_and(|dir| snapshot_available_in(dir))
+    }
+
+    /// Arm the note the next foreground result carries.
+    fn note_restart(&self, note: KernelRestartNote) {
+        *owner::lock(&self.restart_note) = Some(note);
+    }
 }
 
 impl IpythonKernelProvisioner {
@@ -225,7 +282,7 @@ impl IpythonKernelProvisioner {
                 dispose_signal: AbortSignal::new(),
                 notices: Mutex::new(()),
                 pending_detached_completions,
-                restart_note_pending: std::sync::atomic::AtomicBool::new(false),
+                restart_note: Mutex::new(None),
                 skip_restore_next_boot: std::sync::atomic::AtomicBool::new(false),
             }),
         }
@@ -276,11 +333,20 @@ impl IpythonKernelProvisioner {
         self.inner.pending_detached_completions.count()
     }
 
-    /// Mark the next foreground result as a user-requested kernel restart.
-    pub fn note_kernel_restart(&self) {
-        self.inner
-            .restart_note_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    /// Mark the next foreground result as a kernel restart. A restart with no
+    /// running kernel arms no note.
+    pub fn note_kernel_restart(&self, note: KernelRestartNote) {
+        self.inner.note_restart(note);
+    }
+
+    /// What a restart would act on right now: the live kernel process and the
+    /// complete saved namespace, without changing either.
+    #[must_use]
+    pub fn restart_status(&self) -> KernelRestartStatus {
+        KernelRestartStatus {
+            kernel_running: self.manager().is_some_and(|manager| manager.is_running()),
+            snapshot_available: self.inner.snapshot_available(),
+        }
     }
 
     /// Restart the owned kernel now, without touching the session or its
@@ -292,7 +358,15 @@ impl IpythonKernelProvisioner {
     /// write in half. A reset arms its tombstone before the kill and deletes
     /// after it, so no live writer can recreate the namespace behind the reset.
     pub async fn restart_kernel(&self, keep_snapshot: bool) -> KernelRestartOutcome {
-        let had_kernel = self.manager().is_some();
+        let mode = if keep_snapshot {
+            KernelRestartMode::Restore
+        } else {
+            KernelRestartMode::Reset
+        };
+        // A manager can outlive its kernel after a crash; only the running
+        // lifecycle counts as "had a kernel". A starting manager does not.
+        let had_kernel = self.manager().is_some_and(|manager| manager.is_running());
+        let had_snapshot = self.inner.snapshot_available();
         let snapshot_dir = self.inner.options.snapshot_dir.clone();
         if keep_snapshot {
             // An explicit restore supersedes an earlier reset: the next boot
@@ -325,24 +399,31 @@ impl IpythonKernelProvisioner {
                 discard_error = discard_saved_namespace(dir).error;
             }
         }
-        self.note_kernel_restart();
-        KernelRestartOutcome {
+        let snapshot_available = self.inner.snapshot_available();
+        let outcome = KernelRestartOutcome {
             had_kernel,
-            snapshot_available: snapshot_dir
-                .as_ref()
-                .is_some_and(|dir| snapshot_available_in(dir)),
+            had_snapshot,
+            snapshot_available,
             discard_error,
+        };
+        // Only a torn-down kernel is reported: a restart with no running
+        // kernel must not tell the model it lost one.
+        if had_kernel {
+            self.note_kernel_restart(KernelRestartNote {
+                mode,
+                had_snapshot,
+                snapshot_available,
+                discard_failed: outcome.discard_error.is_some(),
+            });
         }
+        outcome
     }
 
-    /// Whether the kernel restarted because its predecessor was retired for
-    /// an ignored stop interrupt, taking the note: exactly one foreground
-    /// result names the restart.
+    /// The restart the next foreground result must report, when a kernel was
+    /// torn down: exactly one foreground result names the restart.
     #[allow(clippy::must_use_candidate)] // the read is a take, not a pure query
-    pub fn take_kernel_restart_note(&self) -> bool {
-        self.inner
-            .restart_note_pending
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    pub fn take_kernel_restart_note(&self) -> Option<KernelRestartNote> {
+        owner::lock(&self.inner.restart_note).take()
     }
 
     /// The session's live background kernel work: detached cells awaiting
