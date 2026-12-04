@@ -239,9 +239,11 @@ async def restart_kernel(mode: str = "restore") -> dict[str, Any]:
     """Restart this session's Python kernel without restarting the daemon.
 
     ``mode="restore"`` keeps the last saved namespace for the next boot;
-    ``mode="reset"`` drops it and starts empty. The host answers before the
-    kernel stops, so a responsive cell can observe the scheduled restart; a
-    hard-hung synchronous cell cannot reach this function at all.
+    ``mode="reset"`` drops it and the next boot starts empty. The host answers
+    ``{"scheduled": true, "mode": ...}`` before the kernel stops, and runs the
+    restart once this cell settles, so the cell's output reaches the model
+    before the teardown. A hard-hung synchronous cell cannot reach this
+    function at all.
     """
     if mode not in ("restore", "reset"):
         raise ValueError("mode must be 'restore' or 'reset'")

@@ -1221,8 +1221,12 @@ impl SessionEngine {
 
     /// Restart the kernel for an explicit user action. `keep_snapshot` keeps
     /// the last saved namespace for the next boot; `false` drops it and arms
-    /// an empty next boot. Returns whether a kernel was running.
-    pub async fn restart_kernel(&self, keep_snapshot: bool) -> bool {
+    /// an empty next boot. The outcome names what the next boot can restore
+    /// and any failed discard.
+    pub async fn restart_kernel(
+        &self,
+        keep_snapshot: bool,
+    ) -> crate::kernel::provisioner::KernelRestartOutcome {
         self.provisioner.restart_kernel(keep_snapshot).await
     }
 

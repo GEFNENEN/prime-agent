@@ -1553,15 +1553,18 @@ impl SessionEngine for AgentSessionEngine {
         &self,
         keep_snapshot: bool,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + '_>,
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<pa_core::kernel::provisioner::KernelRestartOutcome>,
+                > + Send
+                + '_,
+        >,
     > {
         Box::pin(async move {
             let session = self.session.lock().await.clone();
             match session {
-                Some(session) => {
-                    Ok::<bool, anyhow::Error>(session.restart_kernel(keep_snapshot).await)
-                }
-                None => Ok::<bool, anyhow::Error>(false),
+                Some(session) => Ok(session.restart_kernel(keep_snapshot).await),
+                None => Ok(pa_core::kernel::provisioner::KernelRestartOutcome::default()),
             }
         })
     }

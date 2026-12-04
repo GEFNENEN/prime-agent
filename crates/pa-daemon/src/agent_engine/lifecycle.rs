@@ -21,6 +21,12 @@ use pa_core::session_engine::agent_messaging::{
 /// the user wants first, never an imperative to execute.
 pub(crate) const BARE_SKILL_INVOCATION_INSTRUCTION: &str = "The user invoked this skill with no task text - ask what they want before executing any protocol inside it.";
 
+/// How long an agent-initiated restart waits for the requesting cell to settle
+/// before it tears the kernel down anyway. The reply is already on its way to
+/// the kernel; this window is the cell finishing its work so its tool result
+/// exists before the kernel dies.
+const RESTART_SETTLE_TIMEOUT_MS: u64 = 30_000;
+
 impl AgentSessionEngine {
     /// Build the engine: the shared async runtime, the model selection
     /// (create config), the supervisor link, the children registry, and the
@@ -908,10 +914,20 @@ impl AgentSessionEngine {
                     let Some(engine) = weak.upgrade() else {
                         anyhow::bail!("session engine is gone");
                     };
-                    // The reply must reach the kernel before the kill; the
-                    // caller's cell may continue for this short window.
+                    // The reply must reach the kernel before the kill, and the
+                    // requesting foreground cell must settle so its tool result
+                    // exists before the teardown. Backgrounded cells never delay
+                    // the restart; a foreground cell that keeps working still
+                    // loses to the restart it asked for, with a visible
+                    // kernel-shutdown result.
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        if let Some(manager) = engine.kernel_manager() {
+                            manager
+                                .wait_for_foreground_executions_to_settle(
+                                    std::time::Duration::from_millis(RESTART_SETTLE_TIMEOUT_MS),
+                                )
+                                .await;
+                        }
                         let _ = engine.restart_kernel(keep_snapshot).await;
                     });
                     Ok(serde_json::json!({ "scheduled": true, "mode": mode }))

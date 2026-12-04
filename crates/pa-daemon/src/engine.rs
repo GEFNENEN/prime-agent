@@ -137,13 +137,25 @@ pub trait SessionEngine: Send + Sync {
 
     /// Restart the session's Python kernel without restarting the daemon.
     /// `keep_snapshot` leaves the last saved namespace for the next boot;
-    /// `false` drops it and makes the next boot start empty. Returns whether
-    /// a kernel was running. Engines without a kernel no-op.
+    /// `false` drops it and makes the next boot start empty. The outcome names
+    /// what the next boot can restore and any failed discard. Engines without a
+    /// kernel no-op.
     fn restart_kernel(
         &self,
         _keep_snapshot: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>> {
-        Box::pin(async { Ok::<bool, anyhow::Error>(false) })
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<pa_core::kernel::provisioner::KernelRestartOutcome>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async {
+            Ok::<pa_core::kernel::provisioner::KernelRestartOutcome, anyhow::Error>(
+                pa_core::kernel::provisioner::KernelRestartOutcome::default(),
+            )
+        })
     }
 
     /// Switch the queue delivery modes live: apply the persisted mode to

@@ -425,14 +425,27 @@ impl Worker {
             }
         };
         match self.engine.restart_kernel(keep_snapshot).await {
-            Ok(had_kernel) => response_success(
-                None,
-                "restart_kernel",
-                Some(json!({
-                    "mode": mode,
-                    "hadKernel": had_kernel,
-                })),
-            ),
+            Ok(outcome) => {
+                if let Some(error) = outcome.discard_error {
+                    // The kernel restarted, but the namespace the user asked to
+                    // discard survived: that deletion failure is never a success.
+                    return response_failure(
+                        None,
+                        "restart_kernel",
+                        &format!("the saved Python namespace could not be deleted: {error}"),
+                        None,
+                    );
+                }
+                response_success(
+                    None,
+                    "restart_kernel",
+                    Some(json!({
+                        "mode": mode,
+                        "hadKernel": outcome.had_kernel,
+                        "snapshotAvailable": outcome.snapshot_available,
+                    })),
+                )
+            }
             Err(error) => response_failure(None, "restart_kernel", &error.to_string(), None),
         }
     }

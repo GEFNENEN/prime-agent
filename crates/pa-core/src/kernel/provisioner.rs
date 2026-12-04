@@ -21,8 +21,10 @@ use crate::kernel::shared::{
     ExecuteOptions, HostRequestHandlers, KernelManagerOptions, KernelShutdownOptions,
     KernelSnapshotConfig, BASH_COMPLETED_REQUEST_TYPE, BOOTSTRAP_EXECUTION_TIMEOUT_MS,
 };
-use crate::kernel::state_snapshot::RestoreResult;
-use crate::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
+use crate::kernel::state_snapshot::{
+    arm_discard_marker, complete_pending_discard, discard_saved_namespace, manifest_path_in,
+    snapshot_available_in, snapshot_path_in, sweep_snapshot_temps, RestoreResult,
+};
 
 mod owner;
 
@@ -90,6 +92,18 @@ pub enum KernelBootstrapOutcome {
     Ready,
     /// Any stage failed; the kernel was torn down before the error surfaced.
     Error,
+}
+
+/// What one kernel restart performed, and what the next boot can restore.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelRestartOutcome {
+    /// A kernel was running when the restart was requested.
+    pub had_kernel: bool,
+    /// A complete saved namespace is available for the next boot.
+    pub snapshot_available: bool,
+    /// A reset could not delete the saved namespace. Its tombstone keeps the
+    /// namespace from reviving; the next boot starts empty and retries.
+    pub discard_error: Option<String>,
 }
 
 /// One kernel boot's facts for the `kernel_bootstrap_*` session counters.
@@ -269,34 +283,56 @@ impl IpythonKernelProvisioner {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Remove the saved namespace payload and manifest. Best-effort: the reset
-    /// also arms the skip-restore flag for the next boot.
-    pub fn clear_snapshot(&self) {
-        let Some(dir) = &self.inner.options.snapshot_dir else {
-            return;
-        };
-        for path in [snapshot_path_in(dir), manifest_path_in(dir)] {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
     /// Restart the owned kernel now, without touching the session or its
     /// transcript. `keep_snapshot` preserves the last saved namespace for the
     /// next boot; `false` drops it and makes the next boot start empty.
-    /// Returns whether a kernel was running.
-    pub async fn restart_kernel(&self, keep_snapshot: bool) -> bool {
+    ///
+    /// A restart that keeps the snapshot first lets an in-flight capture settle
+    /// and commits one final complete snapshot, so the teardown never cuts a
+    /// write in half. A reset arms its tombstone before the kill and deletes
+    /// after it, so no live writer can recreate the namespace behind the reset.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> KernelRestartOutcome {
         let had_kernel = self.manager().is_some();
-        if !keep_snapshot {
+        let snapshot_dir = self.inner.options.snapshot_dir.clone();
+        if keep_snapshot {
+            // An explicit restore supersedes an earlier reset: the next boot
+            // must try whatever complete snapshot is on disk.
+            self.inner
+                .skip_restore_next_boot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(manager) = self.manager() {
+                manager.flush_snapshot_for_restart().await;
+            }
+        } else {
             self.inner
                 .skip_restore_next_boot
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // The tombstone lands before the kill: a capture that commits while
+            // the kernel is still alive must not make the reset namespace
+            // restorable again. This write only closes that window; the
+            // post-kill discard repeats it and reports any failure.
+            if let Some(dir) = &snapshot_dir {
+                let _ = arm_discard_marker(dir);
+            }
         }
         self.kill_and_wait().await;
-        if !keep_snapshot {
-            self.clear_snapshot();
+        let mut discard_error = None;
+        if let Some(dir) = &snapshot_dir {
+            if keep_snapshot {
+                // A killed writer's staged temps are never restorable state.
+                let _ = sweep_snapshot_temps(dir);
+            } else {
+                discard_error = discard_saved_namespace(dir).error;
+            }
         }
         self.note_kernel_restart();
-        had_kernel
+        KernelRestartOutcome {
+            had_kernel,
+            snapshot_available: snapshot_dir
+                .as_ref()
+                .is_some_and(|dir| snapshot_available_in(dir)),
+            discard_error,
+        }
     }
 
     /// Whether the kernel restarted because its predecessor was retired for
@@ -576,7 +612,7 @@ async fn start_kernel(
         .options
         .snapshot_dir
         .as_ref()
-        .is_some_and(|dir| snapshot_path_in(dir).exists());
+        .is_some_and(|dir| snapshot_available_in(dir));
     let result = start_kernel_impl(inner, boot).await;
     if let Some(report) = &inner.options.on_bootstrap_result {
         report(KernelBootstrapStats {
@@ -725,7 +761,14 @@ async fn start_kernel_impl(
         .skip_restore_next_boot
         .load(std::sync::atomic::Ordering::SeqCst);
     if let Some(dir) = &snapshot_dir {
-        snapshot_existed = !skip_restore && snapshot_path_in(dir).exists();
+        // A killed writer's staged temps are dead weight, never restorable state.
+        let _ = sweep_snapshot_temps(dir);
+        // This boot is the first moment no writer of the killed kernel can
+        // recreate the payload, so a reset whose deletion could not finish is
+        // retried and its tombstone cleared here. A failed retry keeps both the
+        // tombstone and the empty start.
+        let _ = complete_pending_discard(dir);
+        snapshot_existed = !skip_restore && snapshot_available_in(dir);
         if snapshot_existed {
             boot.emit("Restoring Python state...").await;
             let restore = manager.restore_state().await;
