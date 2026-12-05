@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `e955fba08`（v0.10.7）
-版本：`0.10.7+custom.64`
-补丁数：**37**
+版本：`0.10.7+custom.65`
+补丁数：**38**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -45,3 +45,4 @@
 | 54 | fix | 在 cell 的 `rlm` 命名空间暴露 `restart_kernel` | `939cc9b60` |
 | 55 | feat | 无损 fork：只分支会话文件，源 worker 与 kernel 保持运行 | `2b06018f2` |
 | 56 | feat | OpenCode Go 账号目录、配额状态与账号切换（daemon 三命令） | `7d252dd88` |
+| 57 | feat | `get_opencode_go_state` 支持 `includeAllQuotas`，按上限 8 并发批量拉取各账号配额 | `5ea5d7f9d` |
