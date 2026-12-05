@@ -979,6 +979,8 @@ pub enum DaemonCommand {
         active_session_id: String,
         #[serde(default)]
         refresh: bool,
+        #[serde(default)]
+        include_all_quotas: bool,
         #[serde(flatten)]
         rest: JsonMap,
     },

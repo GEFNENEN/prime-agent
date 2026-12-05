@@ -10,6 +10,7 @@ use pa_core::opencode_go::accounts::OpenCodeGoAccountStore;
 use pa_core::opencode_go::quota::{
     fetch_usage, iso8601_utc, usage_base, UsageStatus, UsageWindows,
 };
+use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +19,9 @@ use crate::worker::Worker;
 
 const PROVIDER: &str = "opencode-go";
 const CACHE_TTL_MS: u64 = 30_000;
+/// The quota panel reads every catalog account once on open. Cap the fan-out
+/// so a batch cannot trade one slow upstream for an unbounded wall clock.
+const ALL_QUOTA_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 struct CachedQuota {
@@ -204,7 +208,7 @@ async fn quota_data(account_id: Option<String>, key: Option<String>, refresh: bo
     })
 }
 
-async fn build_state(worker: &Worker, refresh: bool) -> Value {
+async fn build_state(worker: &Worker, refresh: bool, include_all_quotas: bool) -> Value {
     let store = OpenCodeGoAccountStore::open(&worker.config.agent_dir);
     let mut auth = AuthStorage::create(&worker.config.agent_dir);
     auth.reload();
@@ -224,9 +228,40 @@ async fn build_state(worker: &Worker, refresh: bool) -> Value {
         .clone()
         .or_else(|| stored_key.clone())
         .or_else(|| auth.get_api_key(PROVIDER));
-    let quota = quota_data(effective_account_id.clone(), effective_key, refresh).await;
+    let account_list = store.accounts().to_vec();
+    let mut account_quotas: HashMap<String, Value> = HashMap::new();
+    if include_all_quotas {
+        let fetched = futures::stream::iter(account_list.iter().cloned().map(|account| async move {
+            let id = account.id.clone();
+            let quota = quota_data(Some(account.id), Some(account.key), refresh).await;
+            (id, quota)
+        }))
+        .buffer_unordered(ALL_QUOTA_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        account_quotas.extend(fetched);
+    }
+    let quota = if include_all_quotas {
+        match effective_account_id
+            .as_deref()
+            .and_then(|id| account_quotas.get(id))
+        {
+            Some(quota) => quota.clone(),
+            None => quota_data(effective_account_id.clone(), effective_key, refresh).await,
+        }
+    } else {
+        quota_data(effective_account_id.clone(), effective_key, refresh).await
+    };
+    let account_quotas = if include_all_quotas {
+        account_list
+            .iter()
+            .filter_map(|account| account_quotas.get(&account.id).cloned())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let accounts = account_rows(&store, active_account_id.as_deref());
-    let data = json!({
+    let mut data = json!({
         "provider": PROVIDER,
         "credentialSource": credential_source(&mut auth),
         "activeAccountId": active_account_id,
@@ -236,6 +271,11 @@ async fn build_state(worker: &Worker, refresh: bool) -> Value {
         "accounts": accounts,
         "quota": quota,
     });
+    if include_all_quotas {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("accountQuotas".to_string(), json!(account_quotas));
+        }
+    }
     data
 }
 
@@ -252,7 +292,11 @@ pub(crate) async fn handle_get_state(
         .get("refresh")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let data = build_state(worker, refresh).await;
+    let include_all_quotas = payload
+        .get("includeAllQuotas")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let data = build_state(worker, refresh, include_all_quotas).await;
     response_success(None, command_type, Some(data))
 }
 
