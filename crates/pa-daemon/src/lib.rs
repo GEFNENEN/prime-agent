@@ -64,6 +64,7 @@ pub(crate) mod messaging;
 pub mod model_allowlist;
 pub(crate) mod model_catalog;
 pub(crate) mod model_switch;
+pub(crate) mod opencode_go;
 mod overflow_compaction;
 pub mod ownership;
 pub mod paths;

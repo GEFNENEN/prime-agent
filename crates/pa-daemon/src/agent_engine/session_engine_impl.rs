@@ -429,6 +429,15 @@ impl SessionEngine for AgentSessionEngine {
         let _ = self.effective_thinking();
     }
 
+    fn set_request_api_key_override(&self, provider: &str, api_key: Option<String>) -> bool {
+        self.install_request_api_key_override(provider, api_key);
+        true
+    }
+
+    fn request_api_key_override(&self, provider: &str) -> Option<String> {
+        AgentSessionEngine::current_request_api_key_override(self, provider)
+    }
+
     fn configure_create_model(&self, selection: EngineModelSelection) {
         // The create's explicit flags fold into the runtime config (TS
         // `mergeAgentSessionRuntimeConfig`) and must survive the restore reset.

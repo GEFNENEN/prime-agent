@@ -52,6 +52,7 @@ pub mod hindsight;
 pub mod kernel;
 pub mod mcp;
 pub mod models;
+pub mod opencode_go;
 pub mod packages;
 pub mod platform;
 pub mod prompts;

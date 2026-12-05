@@ -190,6 +190,7 @@ impl AgentSessionEngine {
             request_auth_oauth: std::sync::Arc::new(pa_core::auth::ProviderOAuth::new()),
             request_auth_registry: std::sync::Mutex::new(None),
             selection_api_key_provider: std::sync::RwLock::new(None),
+            request_api_key_override: std::sync::RwLock::new(None),
             image_route: std::sync::Mutex::new(None),
             reload_lock: std::sync::Mutex::new(()),
             own_summary: std::sync::Arc::new(std::sync::Mutex::new(None)),

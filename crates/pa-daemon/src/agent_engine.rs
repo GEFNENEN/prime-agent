@@ -232,6 +232,10 @@ pub struct AgentSessionEngine {
     /// key serves that provider only (see
     /// [`Self::selection_api_key_for`]).
     pub(crate) selection_api_key_provider: std::sync::RwLock<Option<String>>,
+    /// A session-scoped account override: the catalog key and the provider it
+    /// is bound to. Kept separate from `selection.api_key` so clearing the
+    /// override restores the create-time key instead of erasing it.
+    pub(crate) request_api_key_override: std::sync::RwLock<Option<(String, String)>>,
     /// One shared supervisor-link client: agent messaging and RLM children
     /// multiplex the same connection.
     link: Arc<crate::supervisor_link::SupervisorLink>,

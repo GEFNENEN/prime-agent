@@ -163,6 +163,12 @@ impl Worker {
             "heartbeat_get" => self.handle_heartbeat_get(payload),
             "heartbeat_set" => self.handle_heartbeat_set(payload).await,
             "heartbeat_update" => self.handle_heartbeat_update(payload).await,
+            "get_opencode_go_state" => {
+                crate::opencode_go::handle_get_state(self, command_type, payload).await
+            }
+            "switch_opencode_go_account" => {
+                crate::opencode_go::handle_switch(self, command_type, payload).await
+            }
             other => response_failure(
                 None,
                 command_type,

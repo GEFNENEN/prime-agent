@@ -633,6 +633,24 @@ impl Supervisor {
     ) -> (Vec<Value>, bool) {
         match command {
             DaemonCommand::AckResult { .. } => (Vec::new(), false),
+            DaemonCommand::SetOpencodeGoAccount {
+                action,
+                name,
+                key,
+                account_id,
+                ..
+            } => {
+                let response = crate::opencode_go::handle_set(
+                    &self.options.agent_dir,
+                    &command_id,
+                    &type_name,
+                    action,
+                    name.as_deref(),
+                    key.as_deref(),
+                    account_id.as_deref(),
+                );
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::Restart { .. } | DaemonCommand::Shutdown { .. } => {
                 // WHO asked: the request's client id and command id land in the daemon log
                 // the moment the drain commits, so the client that stopped the daemon is

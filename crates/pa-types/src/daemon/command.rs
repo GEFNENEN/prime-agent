@@ -971,6 +971,43 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Read the OpenCode Go account catalog plus the current quota windows.
+    /// Session-scoped; the worker answers from its own 30s quota cache.
+    GetOpencodeGoState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Mutate the global OpenCode Go account catalog: add, importCurrent,
+    /// rename, remove, or setDefault. Control-plane.
+    SetOpencodeGoAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Pin this session to one catalog account, or clear the pin with a null
+    /// `accountId`. Session-scoped.
+    SwitchOpencodeGoAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     SetModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

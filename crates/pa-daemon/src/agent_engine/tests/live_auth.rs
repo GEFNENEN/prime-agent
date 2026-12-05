@@ -1481,3 +1481,58 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     // Restore the built-in the shadowed registration replaced.
     pa_ai::registry::register_builtin_api_providers();
 }
+
+    /// The session-scoped account override rides the same per-call resolution:
+    /// setting it switches the served key, clearing it restores the create key
+    /// (or the store when the create carried no key), and another provider is
+    /// unaffected.
+    #[test]
+    fn a_session_account_override_serves_and_clears_without_touching_the_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        write_credential_backed_faux_provider(&agent_dir);
+        write_oauth_credential(&agent_dir, "stored-access");
+        let engine = live_auth_engine(dir.path(), Some("sk-create"), "battery", "mock-1");
+        let model = engine.resolve_model().expect("the custom model resolves");
+        assert_eq!(
+            engine.resolve_request_auth(&model).api_key.as_deref(),
+            Some("sk-create")
+        );
+        assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
+        assert_eq!(
+            engine.resolve_request_auth(&model).api_key.as_deref(),
+            Some("sk-account")
+        );
+        assert_eq!(
+            engine.request_api_key_override("battery").as_deref(),
+            Some("sk-account")
+        );
+        assert!(engine.set_request_api_key_override("battery", None));
+        assert_eq!(
+            engine.resolve_request_auth(&model).api_key.as_deref(),
+            Some("sk-create"),
+            "clearing the account override restores the create-time key"
+        );
+        assert_eq!(engine.request_api_key_override("battery"), None);
+    }
+
+    /// With no create key, clearing the account override falls back to the store.
+    #[test]
+    fn clearing_a_session_account_override_falls_back_to_the_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        write_credential_backed_faux_provider(&agent_dir);
+        write_oauth_credential(&agent_dir, "stored-access");
+        let engine = live_auth_engine(dir.path(), None, "battery", "mock-1");
+        let model = engine.resolve_model().expect("the custom model resolves");
+        assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
+        assert_eq!(
+            engine.resolve_request_auth(&model).api_key.as_deref(),
+            Some("sk-account")
+        );
+        assert!(engine.set_request_api_key_override("battery", None));
+        assert_eq!(
+            engine.resolve_request_auth(&model).api_key.as_deref(),
+            Some("stored-access")
+        );
+    }

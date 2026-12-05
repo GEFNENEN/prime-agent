@@ -57,6 +57,8 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "replace_acp_mcp_servers"
         | "get_model_catalog"
         | "get_available_models"
+        | "get_opencode_go_state"
+        | "switch_opencode_go_account"
         | "get_queue"
         | "mutate_queued_message"
         | "clear_queue"
@@ -146,6 +148,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "heartbeats_list",
     "update_restore_status",
     "heartbeat_get",
+    "get_opencode_go_state",
     "get_session_context",
     "get_session_tree",
     "get_user_messages_for_forking",
@@ -194,12 +197,15 @@ mod tests {
             "get_last_assistant_text",
             "start_side_question",
             "kernel_restart_status",
+            "get_opencode_go_state",
+            "switch_opencode_go_account",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
         for control in [
             "list",
             "get_direct_worker_transport",
+            "set_opencode_go_account",
             "create",
             "kill",
             "rename",

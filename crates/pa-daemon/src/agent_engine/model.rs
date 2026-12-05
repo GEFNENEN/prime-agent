@@ -435,7 +435,18 @@ impl AgentSessionEngine {
     }
 
     /// The selection's explicit key when it was configured for `provider`.
+    /// A session account override wins over the create-time key.
     pub(crate) fn selection_api_key_for(&self, provider: &str) -> Option<String> {
+        if let Some((bound_provider, key)) = self
+            .request_api_key_override
+            .read()
+            .expect("request api key override lock")
+            .as_ref()
+        {
+            if bound_provider == provider {
+                return Some(key.clone());
+            }
+        }
         let bound = self
             .selection_api_key_provider
             .read()
@@ -444,6 +455,27 @@ impl AgentSessionEngine {
             return None;
         }
         self.current_selection().api_key
+    }
+
+    /// Set or clear the session-scoped account override. Kept separate from
+    /// [`Self::selection_api_key_for`]'s create-time key so clearing restores
+    /// the create selection rather than losing it.
+    pub(super) fn install_request_api_key_override(&self, provider: &str, api_key: Option<String>) {
+        let mut slot = self
+            .request_api_key_override
+            .write()
+            .expect("request api key override lock");
+        *slot = api_key.map(|key| (provider.to_string(), key));
+    }
+
+    /// The current session override for `provider`, if any.
+    pub(crate) fn current_request_api_key_override(&self, provider: &str) -> Option<String> {
+        self.request_api_key_override
+            .read()
+            .expect("request api key override lock")
+            .as_ref()
+            .filter(|(bound_provider, _)| bound_provider == provider)
+            .map(|(_, key)| key.clone())
     }
 
     /// The full request-auth resolution: the registry's single lookup —

@@ -336,6 +336,19 @@ pub trait SessionEngine: Send + Sync {
     /// the flags are authoritative and survive every session replacement.
     fn configure_create_model(&self, _selection: EngineModelSelection) {}
 
+    /// Pin the next requests for `provider` to `api_key`, or clear the pin
+    /// with `None`. The key is process-only and never serialized. Engines
+    /// without a live request-auth resolver (the scripted harness) return
+    /// `false`.
+    fn set_request_api_key_override(&self, _provider: &str, _api_key: Option<String>) -> bool {
+        false
+    }
+
+    /// The current process-only account key pinned for `provider`.
+    fn request_api_key_override(&self, _provider: &str) -> Option<String> {
+        None
+    }
+
     /// The create's model selection settled (after the saved-model restore),
     /// plus whether the session continues an existing file.
     fn configure_startup(&self, _is_continuing: bool) {}

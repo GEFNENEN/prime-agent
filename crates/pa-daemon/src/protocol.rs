@@ -115,6 +115,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "heartbeat_get",
     "heartbeat_set",
     "heartbeat_update",
+    "get_opencode_go_state",
+    "set_opencode_go_account",
+    "switch_opencode_go_account",
     "set_model",
     "cycle_model",
     "set_thinking_level",
@@ -362,6 +365,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "kernel_restart",
                 "agent_roster",
                 "direct_peer_transport",
+                "opencode_go_accounts",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -790,6 +794,12 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::HeartbeatUpdate {
             active_session_id, ..
         }
+        | DaemonCommand::GetOpencodeGoState {
+            active_session_id, ..
+        }
+        | DaemonCommand::SwitchOpencodeGoAccount {
+            active_session_id, ..
+        }
         | DaemonCommand::SetModel {
             active_session_id, ..
         }
@@ -956,6 +966,7 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::SearchSessionContent { .. }
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
+        | DaemonCommand::SetOpencodeGoAccount { .. }
         | DaemonCommand::Restart { .. }
         | DaemonCommand::Shutdown { .. } => None,
     }
@@ -1046,6 +1057,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HeartbeatGet { .. } => "heartbeat_get",
         DaemonCommand::HeartbeatSet { .. } => "heartbeat_set",
         DaemonCommand::HeartbeatUpdate { .. } => "heartbeat_update",
+        DaemonCommand::GetOpencodeGoState { .. } => "get_opencode_go_state",
+        DaemonCommand::SetOpencodeGoAccount { .. } => "set_opencode_go_account",
+        DaemonCommand::SwitchOpencodeGoAccount { .. } => "switch_opencode_go_account",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",

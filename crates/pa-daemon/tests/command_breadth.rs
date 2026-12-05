@@ -231,6 +231,18 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "heartbeat_update", "activeSessionId": "sess", "action": "pause"}"#,
     ),
     (
+        "get_opencode_go_state",
+        r#"{"type": "get_opencode_go_state", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "set_opencode_go_account",
+        r#"{"type": "set_opencode_go_account", "action": "remove", "accountId": "a1"}"#,
+    ),
+    (
+        "switch_opencode_go_account",
+        r#"{"type": "switch_opencode_go_account", "activeSessionId": "sess", "accountId": "a1"}"#,
+    ),
+    (
         "set_model",
         r#"{"type": "set_model", "activeSessionId": "sess", "provider": "prov", "modelId": "m"}"#,
     ),
