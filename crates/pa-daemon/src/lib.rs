@@ -80,6 +80,7 @@ pub(crate) mod recovery_pacing;
 mod refine_children;
 pub mod registration;
 pub(crate) mod registry;
+pub mod review;
 mod revival_gate;
 pub mod rlm_child_model;
 pub mod rlm_children;
