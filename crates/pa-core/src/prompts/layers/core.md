@@ -103,32 +103,33 @@ Memories are created by two mechanisms:
     - The refinement event is always saved in the harness state's refinement history
     - A harness message is sent to the agent with the refinement result
 - Active memory management by the agent (the `rlm.harness.*` and `rlm.get_harness_state` calls are synchronous: call them without `await`)
-  - `refine.run(instructions: str | None = None, global_: bool = False) -> dict`: agent-triggered refinement (see above); returns immediately and runs when the current turn ends
+  - `refine.run(instructions: str | None = None, global_: bool = False, *, scope: Literal["local", "project", "global"] | None = None) -> dict`: agent-triggered refinement (see above); returns immediately and runs when the current turn ends. `scope="project"` targets this repository across sessions; `scope="global"` targets all projects; omit for local. `global_=True` remains an alias for global.
 - `refine.status() -> dict`: whether a refinement is already pending for this turn or currently in flight
-  - `rlm.harness.create_memory(title: str, content: str, *, id: str | None = None, path: str = "general", metadata: dict | None = None, global_: bool = False) -> HarnessEntry`: creates a memory; use `global_=True` for cross-session entries (Python reserves `global`, so the parameter is spelled `global_`)
-  - `rlm.harness.update_memory(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.delete_memory(id: str, *, global_: bool = False) -> bool`
-  - `rlm.harness.create_prompt_note(title: str, content: str, *, id: str | None = None, path: str = "policy", metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.update_prompt_note(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.delete_prompt_note(id: str, *, global_: bool = False) -> bool`
-  - `rlm.harness.create_skill(title: str, content: str, *, id: str | None = None, path: str = "general", reference: dict | None = None, arguments: dict | None = None, metadata: dict | None = None, global_: bool = False) -> HarnessEntry`: `reference`/`arguments` describe the Python callable (`reference` requires `{"type": "python"}`, a Python import, and a callable or call pattern)
-  - `rlm.harness.update_skill(id: str, title: str, content: str, *, path: str | None = None, reference: dict | None = None, arguments: dict | None = None, metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.delete_skill(id: str, *, global_: bool = False) -> bool`
-  - `rlm.harness.create_subagent(title: str, content: str, *, id: str | None = None, path: str = "general", metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.update_subagent(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, global_: bool = False) -> HarnessEntry`
-  - `rlm.harness.delete_subagent(id: str, *, global_: bool = False) -> bool`
-  - `rlm.harness.record_refinement(trigger: str, changes: list[str], *, evidence: str = "", outcome: str = "", id: str | None = None, global_: bool = False) -> RefinementEvent`
+  - Harness CRUD methods accept `scope: "local" | "project" | "global"`; omit it for the current session. `global_=True` remains an alias for global. `scope="project"` persists across sessions in the current repository; use it for repository-specific facts and conventions.
+  - `rlm.harness.create_memory(title: str, content: str, *, id: str | None = None, path: str = "general", metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`: creates a memory; use `scope="project"` for repository-specific entries and `scope="global"` for cross-project entries (Python reserves `global`, so the legacy flag is spelled `global_`)
+  - `rlm.harness.update_memory(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.delete_memory(id: str, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> bool`
+  - `rlm.harness.create_prompt_note(title: str, content: str, *, id: str | None = None, path: str = "policy", metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.update_prompt_note(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.delete_prompt_note(id: str, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> bool`
+  - `rlm.harness.create_skill(title: str, content: str, *, id: str | None = None, path: str = "general", reference: dict | None = None, arguments: dict | None = None, metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`: `reference`/`arguments` describe the Python callable (`reference` requires `{"type": "python"}`, a Python import, and a callable or call pattern)
+  - `rlm.harness.update_skill(id: str, title: str, content: str, *, path: str | None = None, reference: dict | None = None, arguments: dict | None = None, metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.delete_skill(id: str, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> bool`
+  - `rlm.harness.create_subagent(title: str, content: str, *, id: str | None = None, path: str = "general", metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.update_subagent(id: str, title: str, content: str, *, path: str | None = None, metadata: dict | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessEntry`
+  - `rlm.harness.delete_subagent(id: str, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> bool`
+  - `rlm.harness.record_refinement(trigger: str, changes: list[str], *, evidence: str = "", outcome: str = "", id: str | None = None, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> RefinementEvent`
   - `rlm.harness.plan_refinement(observation: str, *, failing_component: str = "", next_step: str = "") -> list[str]`: a suggested diagnose -> update -> validate plan
-  - `rlm.harness.overview(*, max_entries_per_kind: int = 20, global_: bool = False) -> str`: memory overview
-  - `rlm.harness.search(query: str, kind: str | None = None, limit: int = 10, *, global_: bool = False) -> list[HarnessEntry]`: ranked term search over entries
-  - `rlm.get_harness_state(state_dir: str | Path | None = None, *, global_: bool = False) -> HarnessState`: full memory details for the selected scope. Can read another agent's `HarnessState` by passing the path to it in `state_dir`
+  - `rlm.harness.overview(*, max_entries_per_kind: int = 20, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> str`: memory overview
+  - `rlm.harness.search(query: str, kind: str | None = None, limit: int = 10, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> list[HarnessEntry]`: ranked term search over entries
+  - `rlm.get_harness_state(state_dir: str | Path | None = None, *, scope: Literal["local", "project", "global"] | None = None, global_: bool = False) -> HarnessState`: full memory details for the selected scope. Can read another agent's `HarnessState` by passing the path to it in `state_dir`
   - `HarnessEntry`
     - `id: str`
     - `kind: Literal["prompt", "memory", "skill", "subagent"]`
     - `title: str`
     - `content: str`
     - `path: str`: category path ("general" for memories, "policy" for prompt notes)
-    - `scope: Literal["local", "global"]`
+    - `scope: Literal["local", "project", "global"]`
     - `reference: dict[str, Any]`: for skills
     - `arguments: dict[str, Any]`: for skills
     - `metadata: dict`
@@ -137,7 +138,7 @@ Memories are created by two mechanisms:
     - `updated_at: str`: ISO timestamp of latest update
     - `version: int`: increments with every update, starting at 1
   - `HarnessState`
-    - `scope: Literal["global", "local"]`
+    - `scope: Literal["local", "project", "global"]`
     - `file_path: Path`
     - `entries: dict[kind, dict[id, HarnessEntry]]`
     - `refinements: list[RefinementEvent]`

@@ -239,7 +239,8 @@ pub fn kernel_python_skills(skills: &[Skill]) -> Vec<KernelPythonSkill> {
 /// (`PRIME_AGENT_CODING_AGENT_DIR`): an embedding host whose ambient env differs must not
 /// leak its own paths into the kernel (#109). A persistent session's artifact dir is
 /// likewise propagated (`RLM_SESSION_DIR` + `RLM_HARNESS_STATE_DIR`), so kernel-side
-/// harness writes land in the session-local store. The artifact dir is keyed by the
+/// harness writes land in the session-local store. The resolved project store rides
+/// `RLM_PROJECT_HARNESS_STATE_DIR` (+ root/id) for project-scoped harness entries. The artifact dir is keyed by the
 /// durable session id (the session file's stem), exported as `RLM_SESSION_ID` for the
 /// persistent `bash()` shells' assignment. `RLM_DAEMONLESS` tells the kernel its session's
 /// children live in this process (`--print`), so a factory run cannot outlive it. `cwd` is
@@ -258,6 +259,7 @@ pub fn kernel_provisioner(
     command_prefix: Option<String>,
     websearch_env: Vec<(String, String)>,
     session_artifact_dir: Option<std::path::PathBuf>,
+    project_scope: Option<&crate::refinement::ProjectScope>,
     cell_timeout_ms: Option<u64>,
     cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
@@ -293,10 +295,21 @@ pub fn kernel_provisioner(
             "RLM_HARNESS_STATE_DIR",
             crate::refinement::get_local_harness_state_dir(session_artifact_dir.as_deref()),
         ),
+        (
+            "RLM_PROJECT_HARNESS_STATE_DIR",
+            project_scope.map(|project| project.harness_dir.clone()),
+        ),
+        (
+            "RLM_PROJECT_ROOT",
+            project_scope.map(|project| project.root.clone()),
+        ),
     ] {
         if let Some(value) = value {
             env.insert(key.to_string(), value.to_string_lossy().to_string());
         }
+    }
+    if let Some(project) = project_scope {
+        env.insert("RLM_PROJECT_ID".to_string(), project.id.clone());
     }
     // A refinement child proposes harness edits in its final message and
     // its parent commits them: the kernel's harness writes refuse.

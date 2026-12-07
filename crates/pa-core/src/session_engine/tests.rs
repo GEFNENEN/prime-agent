@@ -140,6 +140,7 @@ async fn digest_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempf
     let tmp = tempfile::tempdir().unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
         global_dir: tmp.path().join("harness"),
+        project_dir: None,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,
@@ -271,6 +272,7 @@ async fn resume_dedupes_by_state_fingerprint_and_appends_stale_digest_update() {
     crate::refinement::save_harness_state(&harness_dir, &state).unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
         global_dir: harness_dir.clone(),
+        project_dir: None,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,

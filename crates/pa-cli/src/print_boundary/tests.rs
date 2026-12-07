@@ -1249,7 +1249,7 @@ async fn pre_turn_abort_arm_drops_pending_requests_and_continues() {
         .turn_boundary
         .schedule_refine(pa_core::session_engine::turn_boundary::PendingRefine {
             instructions: None,
-            global: false,
+            scope: pa_core::refinement::HarnessScope::Local,
         })
         .await;
     events.lock().unwrap().clear();
@@ -1283,7 +1283,7 @@ async fn requested_refinement_failure_emits_the_refine_failed_event() {
         .turn_boundary
         .schedule_refine(pa_core::session_engine::turn_boundary::PendingRefine {
             instructions: None,
-            global: true,
+            scope: pa_core::refinement::HarnessScope::Global,
         })
         .await;
     admit(&mut boundary, &engine, &model, "seed turn".to_string())
@@ -1319,7 +1319,7 @@ async fn requested_refinement_streams_rows_and_refine_complete() {
         .turn_boundary
         .schedule_refine(pa_core::session_engine::turn_boundary::PendingRefine {
             instructions: None,
-            global: true,
+            scope: pa_core::refinement::HarnessScope::Global,
         })
         .await;
     admit(&mut boundary, &engine, &model, "seed turn".to_string())

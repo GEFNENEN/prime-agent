@@ -295,7 +295,7 @@ impl Worker {
         )
     }
 
-    /// `refine { instructions?, rollbackId?, global? }` (TS `session.refine`): the
+    /// `refine { instructions?, rollbackId?, global?, scope? }` (TS `session.refine`): the
     /// mechanical rollback applies inline (answering its `RefinementResult`); every
     /// planning refinement is the refinement child's — the command spawns it and
     /// returns immediately (fire-and-wake), and the child's proposal applies when
@@ -305,6 +305,36 @@ impl Worker {
         if let Err(response) = self.require_created("refine") {
             return response;
         }
+        let scope = match payload.get("scope") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => {
+                let Some(scope) = pa_core::refinement::HarnessScope::parse_name(value) else {
+                    return response_failure(
+                        None,
+                        "refine",
+                        "refine scope must be 'local', 'project', or 'global'",
+                        None,
+                    );
+                };
+                Some(scope)
+            }
+            Some(_) => {
+                return response_failure(None, "refine", "refine scope must be a string", None);
+            }
+        };
+        let global = match payload.get("global") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => {
+                return response_failure(None, "refine", "refine global must be a boolean", None);
+            }
+        };
+        if let (Some(scope), Some(global)) = (scope, global) {
+            if global != (scope == pa_core::refinement::HarnessScope::Global) {
+                return response_failure(None, "refine", "refine scope and global disagree", None);
+            }
+        }
+        let global = global.unwrap_or(false);
         let options = pa_core::session_engine::refine::RefineOptions {
             instructions: payload
                 .get("instructions")
@@ -314,10 +344,8 @@ impl Worker {
                 .get("rollbackId")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            global: payload
-                .get("global")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            scope,
+            global,
         };
         let origin = {
             let core = self.core.lock().unwrap();

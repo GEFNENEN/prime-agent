@@ -854,8 +854,16 @@ impl AgentSessionEngine {
         let options =
             pa_core::session_engine::slash_commands::parse_refine_command_options(&command.args)
                 .map_err(|error| anyhow::anyhow!(error))?;
+        let scope = if options.project {
+            pa_core::refinement::HarnessScope::Project
+        } else if options.global {
+            pa_core::refinement::HarnessScope::Global
+        } else {
+            pa_core::refinement::HarnessScope::Local
+        };
         let refine_options = pa_core::session_engine::refine::RefineOptions {
-            global: options.global,
+            scope: Some(scope),
+            global: scope == pa_core::refinement::HarnessScope::Global,
             instructions: options.instructions,
             rollback_id: options.rollback_id,
         };

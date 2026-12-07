@@ -279,6 +279,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         settings.settings().shell_path.as_deref(),
     )?
     .map(std::path::PathBuf::from);
+    // Stable project identity for the project-scoped harness. The marker lives
+    // in the git common dir (or the root alias for a non-git folder), so the
+    // store survives a folder rename/move instead of following the path.
+    let project_scope = crate::refinement::resolve_project_scope(&config.agent_dir, &cwd).await;
     // TS injects the prefix only when truthy (an empty string stays unset).
     let kernel_command_prefix = settings
         .settings()
@@ -593,6 +597,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         kernel_command_prefix,
         websearch_env,
         session_artifact_dir,
+        Some(&project_scope),
         cell_timeout_ms,
         cell_wake,
         config.on_background_cell.clone(),
@@ -704,6 +709,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // the interfaces the digest may reference.
     let digest_context = super::harness_digest::HarnessDigestContext {
         global_dir: crate::refinement::get_global_harness_state_dir(&config.agent_dir),
+        project_dir: Some(project_scope.harness_dir.clone()),
         local_dir: local_harness_dir,
         include_ipython: active_tool_names
             .iter()
@@ -1066,6 +1072,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         super::factory_host::FactoryHost::new(super::factory_host::FactoryHostConfig {
             agent_dir: config.agent_dir.clone(),
             global_harness_dir: crate::refinement::get_global_harness_state_dir(&config.agent_dir),
+            project_harness_dir: Some(project_scope.harness_dir.clone()),
             local_harness_dir: factory_local_harness_dir,
             session_model: factory_session_model,
             allowed_models: factory_allowed_models,

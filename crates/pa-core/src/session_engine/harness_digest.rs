@@ -12,7 +12,7 @@ use crate::refinement::ranking::{
     format_harness_state_for_prompt, harness_digest_fingerprint, harness_query_terms,
     HarnessDigestRenderFlags, HarnessQueryTerms, HarnessStatePromptOptions,
 };
-use crate::refinement::{load_harness_state, merge_harness_states, HarnessScope};
+use crate::refinement::{load_harness_state, HarnessScope};
 
 use super::messages::{HARNESS_DIGEST_PREFIX, HARNESS_DIGEST_SUFFIX};
 
@@ -25,6 +25,9 @@ mod direction;
 pub struct HarnessDigestContext {
     /// Global harness state directory (`<agent dir>/harness`).
     pub global_dir: PathBuf,
+    /// Project harness state directory (`<agent dir>/harness/projects/<id>`),
+    /// when the session resolved a project.
+    pub project_dir: Option<PathBuf>,
     /// Session-local harness state directory (session artifact dir), when the
     /// session persists artifacts.
     pub local_dir: Option<PathBuf>,
@@ -67,7 +70,7 @@ pub struct HarnessDigestRender {
 }
 
 /// The rendered digest body (the `<harness_state>` content): merged global +
-/// local harness state, ranked by the query terms.
+/// project + local harness state, ranked by the query terms.
 #[must_use]
 pub fn harness_digest_text(
     context: &HarnessDigestContext,
@@ -83,11 +86,19 @@ fn render_digest_with_fingerprint(
     query_terms: HarnessQueryTerms,
 ) -> HarnessDigestRender {
     let global = load_harness_state(&context.global_dir, HarnessScope::Global);
+    let project = context
+        .project_dir
+        .as_ref()
+        .map(|dir| load_harness_state(dir, HarnessScope::Project));
     let local = context
         .local_dir
         .as_ref()
         .map(|dir| load_harness_state(dir, HarnessScope::Local));
-    let merged = merge_harness_states(&global, local.as_ref());
+    let merged = crate::refinement::merge_harness_states_with_project(
+        &global,
+        project.as_ref(),
+        local.as_ref(),
+    );
     let render_flags = HarnessDigestRenderFlags {
         include_ipython_examples: context.include_ipython,
         include_shell_examples: context.include_shell_examples,

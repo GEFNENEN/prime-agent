@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use pa_agent::scripted::{tool_call_turn_steps, ScriptStep, ScriptedProvider, ScriptedTurn};
 use pa_agent::stream::AssistantMessageEvent;
+use pa_core::refinement::HarnessScope;
 use pa_core::session::manager::SessionManager;
 use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
 use pa_core::session_engine::turn_boundary::PendingRefine;
@@ -286,7 +287,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         engine.turn_boundary.take_refine().await,
         Some(PendingRefine {
             instructions: Some("persist the kernel round-trip contract observation".to_string()),
-            global: true,
+            scope: HarnessScope::Global,
         })
     );
     assert!(

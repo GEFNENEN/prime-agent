@@ -514,11 +514,29 @@ pub fn compaction_frame_with_reason(
 
 /// `refine`: run the refinement and answer with the `RefinementResult`.
 async fn refine(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(
+            pa_core::refinement::HarnessScope::parse_name(value).ok_or_else(|| {
+                "refine scope must be 'local', 'project', or 'global'".to_string()
+            })?,
+        ),
+        Some(_) => return Err("refine scope must be a string".to_string()),
+    };
+    let global = match payload.get("global") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("refine global must be a boolean".to_string()),
+    };
+    if let (Some(scope), Some(global)) = (scope, global) {
+        if global != (scope == pa_core::refinement::HarnessScope::Global) {
+            return Err("refine scope and global disagree".to_string());
+        }
+    }
+    let global = global.unwrap_or(false);
     let options = pa_core::session_engine::refine::RefineOptions {
-        global: payload
-            .get("global")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        scope,
+        global,
         instructions: payload
             .get("instructions")
             .and_then(Value::as_str)

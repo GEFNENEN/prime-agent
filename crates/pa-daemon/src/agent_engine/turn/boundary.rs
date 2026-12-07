@@ -124,7 +124,8 @@ impl AgentSessionEngine {
             drop(guard);
             if let Some(pending) = pending {
                 let options = pa_core::session_engine::refine::RefineOptions {
-                    global: pending.global,
+                    scope: Some(pending.scope),
+                    global: pending.scope == pa_core::refinement::HarnessScope::Global,
                     instructions: pending.instructions,
                     rollback_id: None,
                 };
@@ -238,6 +239,7 @@ mod tests {
     use super::*;
     use crate::agent_engine::tests::{admit, faux_engine_with_settings};
     use crate::agent_engine::FAUX_TEST_LOCK;
+    use pa_core::refinement::HarnessScope;
     use pa_core::session_engine::turn_boundary::PendingRefine;
     use serde_json::json;
 
@@ -259,7 +261,7 @@ mod tests {
                 .runtime
                 .block_on(session.turn_boundary.schedule_refine(PendingRefine {
                     instructions: Some("Verify the completed outcome".to_string()),
-                    global: false,
+                    scope: HarnessScope::Local,
                 }));
         }
         let mut events = Vec::new();
