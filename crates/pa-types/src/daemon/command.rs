@@ -914,6 +914,15 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// The continual-harness refinement history visible to this session:
+    /// the session-local, project, and global stores, newest first.
+    HarnessRefinements {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     HeartbeatManage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

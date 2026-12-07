@@ -86,6 +86,7 @@ impl Worker {
             "get_rlm_children" => self.handle_get_rlm_children().await,
             "get_context_tree" => self.handle_get_context_tree().await,
             "get_commands" => self.handle_get_commands().await,
+            "harness_refinements" => self.handle_harness_refinements().await,
             "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
             "get_session_context" => self.handle_get_session_context(),
             "get_system_prompt" => self.handle_get_system_prompt().await,

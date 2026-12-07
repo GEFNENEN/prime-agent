@@ -52,6 +52,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_session_stats"
         | "get_context_tree"
         | "get_commands"
+        | "harness_refinements"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"
@@ -146,6 +147,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_queue",
     "cron_list",
     "heartbeats_list",
+    "harness_refinements",
     "update_restore_status",
     "heartbeat_get",
     "get_opencode_go_state",

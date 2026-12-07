@@ -97,6 +97,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_session_stats",
     "get_context_tree",
     "get_commands",
+    "harness_refinements",
     "get_resource_snapshot",
     "replace_acp_mcp_servers",
     "get_model_catalog",
@@ -916,6 +917,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         }
         | DaemonCommand::WorkerRegister {
             active_session_id, ..
+        }
+        | DaemonCommand::HarnessRefinements {
+            active_session_id, ..
         } => Some(active_session_id),
         DaemonCommand::ListSavedSessions {
             active_session_id, ..
@@ -1036,6 +1040,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
+        DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
         DaemonCommand::GetResourceSnapshot { .. } => "get_resource_snapshot",
         DaemonCommand::GetMcpConnections { .. } => "get_mcp_connections",
         DaemonCommand::SetMcpStaticToken { .. } => "set_mcp_static_token",
