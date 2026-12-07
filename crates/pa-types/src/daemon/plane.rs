@@ -56,6 +56,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "review_get_state"
         | "review_run_now"
         | "review_decide"
+        | "review_fix_in_new_turn"
         | "review_update_session"
         | "get_resource_snapshot"
         | "get_mcp_connections"
@@ -210,6 +211,7 @@ mod tests {
             "review_get_state",
             "review_run_now",
             "review_decide",
+            "review_fix_in_new_turn",
             "review_update_session",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
@@ -269,6 +271,7 @@ mod tests {
             "commit_update_restart",
             "review_run_now",
             "review_decide",
+            "review_fix_in_new_turn",
             "review_update_settings",
             "review_update_session",
         ] {

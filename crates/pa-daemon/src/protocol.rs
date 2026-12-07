@@ -101,6 +101,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "review_get_state",
     "review_run_now",
     "review_decide",
+    "review_fix_in_new_turn",
     "review_get_settings",
     "review_update_settings",
     "review_update_session",
@@ -937,6 +938,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewDecide {
             active_session_id, ..
         }
+        | DaemonCommand::ReviewFixInNewTurn {
+            active_session_id, ..
+        }
         | DaemonCommand::ReviewUpdateSession {
             active_session_id, ..
         } => Some(active_session_id),
@@ -1065,6 +1069,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
         DaemonCommand::ReviewRunNow { .. } => "review_run_now",
         DaemonCommand::ReviewDecide { .. } => "review_decide",
+        DaemonCommand::ReviewFixInNewTurn { .. } => "review_fix_in_new_turn",
         DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",
         DaemonCommand::ReviewUpdateSettings { .. } => "review_update_settings",
         DaemonCommand::ReviewUpdateSession { .. } => "review_update_session",

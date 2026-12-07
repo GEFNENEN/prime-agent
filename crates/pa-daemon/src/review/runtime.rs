@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::engine::ReviewRunReport;
 use super::lifecycle::{
-    ManualReviewStatus, ReviewContinuationTurn, ReviewLifecycle, ReviewLifecycleAction,
+    FixInNewTurnOutcome, ManualReviewStatus, ReviewContinuationTurn, ReviewLifecycle,
+    ReviewLifecycleAction,
     ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent, ReviewLifecycleState,
     ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
 };
@@ -93,6 +94,14 @@ pub struct ReviewStateSnapshot {
     pub can_run_now: bool,
     pub can_run_now_reason: String,
     pub unavailable_reason: Option<String>,
+}
+
+/// The wire answer to one manual Fix in new turn request (#59).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFixInNewTurn {
+    pub outcome: FixInNewTurnOutcome,
+    pub turn_id: Option<String>,
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -313,6 +322,60 @@ impl ReviewRuntime {
         };
         self.publish(payloads);
         status
+    }
+
+    /// Start one manual host continuation turn for the selected chains.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when the runtime is unavailable, is not
+    /// bound to a session, or the continuation cannot be recorded.
+    pub fn fix_in_new_turn(
+        &self,
+        finding_ids: &[String],
+        observation: &ReviewObservation,
+    ) -> Result<ReviewFixInNewTurn, String> {
+        let (answer, payloads) = {
+            let mut state = lock(&self.state);
+            let mut payloads: Vec<ReviewEffectPayload> = self
+                .sync_settings(&mut state)
+                .iter()
+                .map(|effect| Self::payload_for(&state, effect))
+                .collect();
+            if let Some(reason) = state.unavailable.clone() {
+                return Err(reason);
+            }
+            let Some(lifecycle) = state.lifecycle.as_mut() else {
+                return Err("review is not initialized for this session".to_string());
+            };
+            let result = lifecycle
+                .request_fix_in_new_turn(finding_ids, observation)
+                .map_err(|error| format!("review fix request cannot be recorded: {error}"))?;
+            refresh_fences(&mut state);
+            let turn_id = result.turn.as_ref().map(|turn| turn.turn_id.clone());
+            let answer = ReviewFixInNewTurn {
+                outcome: result.outcome,
+                turn_id,
+                skipped: result.skipped,
+            };
+            if let Some(turn) = result.turn {
+                let event = turn.event();
+                let lifecycle_state = state.lifecycle.as_ref().map_or(
+                    ReviewLifecycleState::Disabled,
+                    ReviewLifecycle::state,
+                );
+                payloads.push(Self::state_payload(
+                    &state,
+                    lifecycle_state,
+                    Vec::new(),
+                    vec![event],
+                    Some(turn),
+                ));
+            }
+            (answer, payloads)
+        };
+        self.publish(payloads);
+        Ok(answer)
     }
 
     /// Record one explicit finding decision.
@@ -864,6 +927,17 @@ pub fn manual_status_text(status: ManualReviewStatus) -> &'static str {
         ManualReviewStatus::AlreadyQueued => "already_queued",
         ManualReviewStatus::AlreadyRunning => "already_running",
         ManualReviewStatus::Disabled => "disabled",
+    }
+}
+
+/// The wire text of one Fix in new turn outcome.
+#[must_use]
+pub fn fix_status_text(outcome: FixInNewTurnOutcome) -> &'static str {
+    match outcome {
+        FixInNewTurnOutcome::Started => "started",
+        FixInNewTurnOutcome::Busy => "busy",
+        FixInNewTurnOutcome::Disabled => "disabled",
+        FixInNewTurnOutcome::NoEligibleFindings => "no_eligible_findings",
     }
 }
 

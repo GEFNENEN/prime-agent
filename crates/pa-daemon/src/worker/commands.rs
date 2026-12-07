@@ -90,6 +90,7 @@ impl Worker {
             "review_get_state" => self.handle_review_get_state(),
             "review_run_now" => self.handle_review_run_now().await,
             "review_decide" => self.handle_review_decide(payload),
+            "review_fix_in_new_turn" => self.handle_review_fix_in_new_turn(payload).await,
             "review_update_session" => self.handle_review_update_session(payload),
             "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
             "get_session_context" => self.handle_get_session_context(),

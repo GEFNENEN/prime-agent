@@ -56,8 +56,9 @@ pub use merge::{
 };
 pub use prompt::REVIEW_SYSTEM_PROMPT;
 pub use runtime::{
-    decision_kind, manual_status_text, run_status_text, ReviewBinding, ReviewEffectPayload,
-    ReviewRunPlan, ReviewRuntime, ReviewSink, ReviewStateSnapshot,
+    decision_kind, fix_status_text, manual_status_text, run_status_text, ReviewBinding,
+    ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime, ReviewSink,
+    ReviewStateSnapshot,
 };
 pub use settings::{
     connection_settings_path, model_from_wire, read_connection_settings, read_session_settings,

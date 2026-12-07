@@ -21,7 +21,8 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::{
-    current_workspace_fingerprint, decision_kind, manual_status_text, run_status_text,
+    current_workspace_fingerprint, decision_kind, fix_status_text, manual_status_text,
+    run_status_text,
     ReviewEffectPayload, ReviewEnableOverride, ReviewEngine, ReviewEngineConfig,
     ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection, ReviewModelSetting,
     ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink, ReviewTurnKind, ReviewTurnWork,
@@ -186,6 +187,71 @@ impl Worker {
             "review_run_now",
             Some(json!({ "status": manual_status_text(status) })),
         )
+    }
+
+    /// `review_fix_in_new_turn { findingIds }`: one manual continuation turn
+    /// for the selected chains while the session is quiescent (#59).
+    pub(crate) async fn handle_review_fix_in_new_turn(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_fix_in_new_turn") {
+            return response;
+        }
+        let finding_ids = match payload.get("findingIds") {
+            Some(Value::Array(values)) => {
+                let mut ids = Vec::with_capacity(values.len());
+                for value in values {
+                    let Some(finding_id) = value.as_str() else {
+                        return response_failure(
+                            None,
+                            "review_fix_in_new_turn",
+                            "review_fix_in_new_turn findingIds must be strings",
+                            None,
+                        );
+                    };
+                    ids.push(finding_id.to_string());
+                }
+                ids
+            }
+            None | Some(Value::Null) => {
+                return response_failure(
+                    None,
+                    "review_fix_in_new_turn",
+                    "review_fix_in_new_turn requires findingIds",
+                    None,
+                )
+            }
+            Some(_) => {
+                return response_failure(
+                    None,
+                    "review_fix_in_new_turn",
+                    "review_fix_in_new_turn findingIds must be an array",
+                    None,
+                )
+            }
+        };
+        if finding_ids.is_empty() {
+            return response_failure(
+                None,
+                "review_fix_in_new_turn",
+                "review_fix_in_new_turn requires at least one finding id",
+                None,
+            );
+        }
+        if let Some(reason) = self.review.unavailable_reason() {
+            return response_failure(None, "review_fix_in_new_turn", &reason, None);
+        }
+        let observation = self.review_observation().await;
+        match self.review.fix_in_new_turn(&finding_ids, &observation) {
+            Ok(answer) => response_success(
+                None,
+                "review_fix_in_new_turn",
+                Some(json!({
+                    "outcome": fix_status_text(answer.outcome),
+                    "turnId": answer.turn_id,
+                    "skipped": answer.skipped,
+                })),
+            ),
+            Err(error) => response_failure(None, "review_fix_in_new_turn", &error, None),
+        }
     }
 
     /// `review_decide { findingId, kind, note? }`.

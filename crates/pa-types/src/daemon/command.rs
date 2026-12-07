@@ -996,6 +996,16 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Manual Fix in new turn (#59): one host continuation turn for the
+    /// selected open chains, at most one per chain (#49).
+    ReviewFixInNewTurn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        finding_ids: Vec<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// The connection-level reviewer settings (#52): model, timeout, and the
     /// per-session default. Connection-scoped, so it carries no session
     /// selector.
