@@ -98,6 +98,12 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_context_tree",
     "get_commands",
     "harness_refinements",
+    "review_get_state",
+    "review_run_now",
+    "review_decide",
+    "review_get_settings",
+    "review_update_settings",
+    "review_update_session",
     "get_resource_snapshot",
     "replace_acp_mcp_servers",
     "get_model_catalog",
@@ -367,6 +373,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "agent_roster",
                 "direct_peer_transport",
                 "opencode_go_accounts",
+                "native_review",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -920,6 +927,18 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         }
         | DaemonCommand::HarnessRefinements {
             active_session_id, ..
+        }
+        | DaemonCommand::ReviewGetState {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewRunNow {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewDecide {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewUpdateSession {
+            active_session_id, ..
         } => Some(active_session_id),
         DaemonCommand::ListSavedSessions {
             active_session_id, ..
@@ -971,6 +990,8 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::SetOpencodeGoAccount { .. }
+        | DaemonCommand::ReviewGetSettings { .. }
+        | DaemonCommand::ReviewUpdateSettings { .. }
         | DaemonCommand::Restart { .. }
         | DaemonCommand::Shutdown { .. } => None,
     }
@@ -1041,6 +1062,12 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
         DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
+        DaemonCommand::ReviewGetState { .. } => "review_get_state",
+        DaemonCommand::ReviewRunNow { .. } => "review_run_now",
+        DaemonCommand::ReviewDecide { .. } => "review_decide",
+        DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",
+        DaemonCommand::ReviewUpdateSettings { .. } => "review_update_settings",
+        DaemonCommand::ReviewUpdateSession { .. } => "review_update_session",
         DaemonCommand::GetResourceSnapshot { .. } => "get_resource_snapshot",
         DaemonCommand::GetMcpConnections { .. } => "get_mcp_connections",
         DaemonCommand::SetMcpStaticToken { .. } => "set_mcp_static_token",

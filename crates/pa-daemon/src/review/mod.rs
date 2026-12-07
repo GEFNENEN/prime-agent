@@ -18,7 +18,9 @@ mod lifecycle;
 mod limits;
 mod merge;
 mod prompt;
+mod runtime;
 mod schema;
+mod settings;
 mod store;
 
 #[cfg(test)]
@@ -53,6 +55,17 @@ pub use merge::{
     BeginReviewRun, CompleteReviewRun, ReviewDecisionInput, ReviewRunOutcome,
 };
 pub use prompt::REVIEW_SYSTEM_PROMPT;
+pub use runtime::{
+    decision_kind, manual_status_text, run_status_text, ReviewBinding, ReviewEffectPayload,
+    ReviewRunPlan, ReviewRuntime, ReviewSink, ReviewStateSnapshot,
+};
+pub use settings::{
+    connection_settings_path, model_from_wire, read_connection_settings, read_session_settings,
+    session_settings_path, update_connection_settings, update_session_settings,
+    validate_timeout, ConnectionReviewSettings, ReviewEnableOverride, ReviewModelSetting,
+    ReviewSettingsUpdate, ReviewSettingsView, SessionReviewSettings, REVIEW_SETTINGS_FILE_NAME,
+    REVIEW_SETTINGS_SCHEMA_VERSION,
+};
 pub use schema::{
     active_decision, now_ms, ReviewChangeAction, ReviewClosure, ReviewClosureKind,
     ReviewContinuation, ReviewContinuationKind, ReviewDecision, ReviewDecisionKind, ReviewDelivery,

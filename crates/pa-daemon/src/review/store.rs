@@ -389,7 +389,7 @@ impl ReviewStore {
 /// Durable private write: a fresh temp file, fsync, rename onto the target,
 /// then a directory sync. A torn write never replaces a loadable state, and
 /// the rename carries the temp's owner-only mode onto the target.
-fn atomic_write_private(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn atomic_write_private(path: &Path, content: &str) -> std::io::Result<()> {
     let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();

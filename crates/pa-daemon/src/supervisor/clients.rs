@@ -651,6 +651,60 @@ impl Supervisor {
                 );
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::ReviewGetSettings { .. } => {
+                let response = match crate::review::read_connection_settings(
+                    &self.options.agent_dir,
+                ) {
+                    Ok(settings) => response_success(
+                        Some(&command_id),
+                        &type_name,
+                        Some(json!({ "settings": settings.view() })),
+                    ),
+                    Err(error) => {
+                        response_failure(Some(&command_id), &type_name, &error, None)
+                    }
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::ReviewUpdateSettings {
+                model,
+                timeout_seconds,
+                default_enabled,
+                ..
+            } => {
+                let parsed = match model {
+                    None => Ok(None),
+                    Some(None) => Ok(Some(None)),
+                    Some(Some(value)) => crate::review::model_from_wire(value)
+                        .map(|model| Some(Some(model))),
+                };
+                let response = match parsed {
+                    Err(error) => {
+                        response_failure(Some(&command_id), &type_name, &error, None)
+                    }
+                    Ok(model) => {
+                        let update = crate::review::ReviewSettingsUpdate {
+                            model,
+                            timeout_seconds: *timeout_seconds,
+                            default_enabled: *default_enabled,
+                        };
+                        match crate::review::update_connection_settings(
+                            &self.options.agent_dir,
+                            update,
+                        ) {
+                            Ok(settings) => response_success(
+                                Some(&command_id),
+                                &type_name,
+                                Some(json!({ "settings": settings.view() })),
+                            ),
+                            Err(error) => {
+                                response_failure(Some(&command_id), &type_name, &error, None)
+                            }
+                        }
+                    }
+                };
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::Restart { .. } | DaemonCommand::Shutdown { .. } => {
                 // WHO asked: the request's client id and command id land in the daemon log
                 // the moment the drain commits, so the client that stopped the daemon is

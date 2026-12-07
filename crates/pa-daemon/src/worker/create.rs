@@ -611,6 +611,7 @@ impl Worker {
         }
         // Bind the schedule catalog onto the session (artifact partition,
         // job rebind, scheduler start) — TS `rebindCronJobsToState`.
+        self.bind_review();
         if let Err(error) = self.bind_scheduled_jobs().await {
             return response_failure(None, "create", &error.to_string(), None);
         }
@@ -761,6 +762,7 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     capabilities.push("background_cell_abort".to_string());
     capabilities.push("kernel_restart".to_string());
     capabilities.push("fork_prepare".to_string());
+    capabilities.push("native_review".to_string());
     capabilities
 }
 

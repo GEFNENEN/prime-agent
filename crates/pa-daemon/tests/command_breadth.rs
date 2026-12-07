@@ -243,6 +243,27 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "switch_opencode_go_account", "activeSessionId": "sess", "accountId": "a1"}"#,
     ),
     (
+        "review_get_state",
+        r#"{"type": "review_get_state", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "review_run_now",
+        r#"{"type": "review_run_now", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "review_decide",
+        r#"{"type": "review_decide", "activeSessionId": "sess", "findingId": "f1", "kind": "not_issue"}"#,
+    ),
+    ("review_get_settings", r#"{"type": "review_get_settings"}"#),
+    (
+        "review_update_settings",
+        r#"{"type": "review_update_settings", "timeoutSeconds": 120, "defaultEnabled": true}"#,
+    ),
+    (
+        "review_update_session",
+        r#"{"type": "review_update_session", "activeSessionId": "sess", "enabled": "on", "autoContinue": true}"#,
+    ),
+    (
         "set_model",
         r#"{"type": "set_model", "activeSessionId": "sess", "provider": "prov", "modelId": "m"}"#,
     ),

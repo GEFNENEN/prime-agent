@@ -125,6 +125,48 @@ pub struct PromptInput {
     pub rlm_notice_nonce: Option<String>,
 }
 
+/// Keep an explicit JSON `null` distinct from an absent field: an absent
+/// update keeps the stored value, a `null` clears it.
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// The tri-state per-session review enable override (#53): `inherit` follows
+/// the connection's `defaultEnabled`; `on`/`off` are explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonReviewEnable {
+    Inherit,
+    On,
+    Off,
+}
+
+/// A user's explicit finding decision (#47): `not_issue` / `wont_fix` close the
+/// chain and suppress later reviewer noise; `reopen` explicitly reopens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonReviewDecision {
+    NotIssue,
+    WontFix,
+    Reopen,
+}
+
+/// One connection-level reviewer model selection (#52): an explicit provider
+/// and model id plus an optional reasoning level. Absent means the reviewer
+/// has no configured model, which makes a run `unavailable`, never `pass`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonReviewModel {
+    pub provider: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+}
+
 /// Client commands, tagged by `type`. Every variant carries `id` (bare
 /// commands) and a catch-all for unknown fields, so round-trips stay lossless.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -920,6 +962,80 @@ pub enum DaemonCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The session's native-review projection: findings, runs, lifecycle
+    /// state, settings, and revisions (#53). Strictly read-only.
+    ReviewGetState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Manual Review now (#49): starts immediately when idle and quiescent,
+    /// keeps one pending request while busy, and answers `already_running`
+    /// while a review owns the active slot.
+    ReviewRunNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// A user decision about one finding chain (#47).
+    ReviewDecide {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        finding_id: String,
+        kind: DaemonReviewDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The connection-level reviewer settings (#52): model, timeout, and the
+    /// per-session default. Connection-scoped, so it carries no session
+    /// selector.
+    ReviewGetSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Update the connection-level reviewer settings. Absent fields stay as
+    /// stored; a `null` `model` clears the selection.
+    ReviewUpdateSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// `null` clears the reviewer model; an object is
+        /// `{provider, id, reasoning?}`; absent keeps the stored value.
+        #[allow(clippy::option_option)] // the tri-state IS the semantics
+        #[serde(
+            default,
+            deserialize_with = "deserialize_some",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model: Option<Option<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_enabled: Option<bool>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The per-session review overrides (#53): tri-state enable and the
+    /// auto-continue opt-in.
+    ReviewUpdateSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<DaemonReviewEnable>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_continue: Option<bool>,
         #[serde(flatten)]
         rest: JsonMap,
     },

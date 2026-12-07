@@ -513,6 +513,14 @@ fn refuse_reserved_custom_row(command: &str, row: &Value) -> Result<(), DaemonRe
             None,
         ));
     }
+    if crate::worker::is_reserved_review_custom_type(row) {
+        return Err(response_failure(
+            None,
+            command,
+            &crate::worker::review_message_intake_error(),
+            None,
+        ));
+    }
     Ok(())
 }
 

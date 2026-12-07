@@ -53,6 +53,10 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_context_tree"
         | "get_commands"
         | "harness_refinements"
+        | "review_get_state"
+        | "review_run_now"
+        | "review_decide"
+        | "review_update_session"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"
@@ -140,6 +144,8 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_session_stats",
     "get_context_tree",
     "get_commands",
+    "review_get_state",
+    "review_get_settings",
     "get_resource_snapshot",
     "get_mcp_connections",
     "get_model_catalog",
@@ -201,6 +207,10 @@ mod tests {
             "kernel_restart_status",
             "get_opencode_go_state",
             "switch_opencode_go_account",
+            "review_get_state",
+            "review_run_now",
+            "review_decide",
+            "review_update_session",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
@@ -215,6 +225,8 @@ mod tests {
             "shutdown",
             "restart",
             "retry_worker",
+            "review_get_settings",
+            "review_update_settings",
         ] {
             assert!(!is_session_plane_daemon_command(control), "{control}");
         }
@@ -237,6 +249,8 @@ mod tests {
             "heartbeats_list",
             "get_last_assistant_text",
             "kernel_restart_status",
+            "review_get_state",
+            "review_get_settings",
         ] {
             assert!(!is_daemon_mutating_command(read_only), "{read_only}");
         }
@@ -253,6 +267,10 @@ mod tests {
             "rename",
             "prepare_update_restart",
             "commit_update_restart",
+            "review_run_now",
+            "review_decide",
+            "review_update_settings",
+            "review_update_session",
         ] {
             assert!(is_daemon_mutating_command(mutating), "{mutating}");
         }
