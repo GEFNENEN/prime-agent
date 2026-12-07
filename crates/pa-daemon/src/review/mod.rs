@@ -1,17 +1,20 @@
 //! Native review: the versioned per-session `reviews/state.json` ledger
-//! (#54) and the stateless read-only execution engine (#55).
+//! (#54), the stateless read-only execution engine (#55), and the lifecycle
+//! scheduler with delivery/auto-continue (#56).
 //!
 //! The store is the only source of truth: canonical findings, compact run
 //! audit, and a separate user-decision ledger. Persistence is a locked
 //! atomic write under the session artifact directory; the reviewer engine
-//! and the lifecycle scheduler (#56) mutate it through [`ReviewStore`], and
-//! the daemon RPC (#57) projects [`ReviewReadModel`].
+//! and the lifecycle scheduler mutate it through [`ReviewStore`], and the
+//! daemon RPC (#57) projects [`ReviewReadModel`].
 //!
-//! Deliberately out of scope here: scheduling/delivery turns (#56),
-//! RPC/Tauri (#57), client UI (#58-#60), and integration/UAT (#61).
+//! Deliberately out of scope here: RPC/Tauri (#57), client UI (#58-#60), and
+//! integration/UAT (#61). The worker connects the scheduler's actions and
+//! probes in #57.
 
 mod engine;
 mod evidence;
+mod lifecycle;
 mod limits;
 mod merge;
 mod prompt;
@@ -21,6 +24,8 @@ mod store;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod tests;
 
 pub use engine::{
@@ -28,6 +33,13 @@ pub use engine::{
     ReviewRunReport,
 };
 pub use evidence::current_workspace_fingerprint;
+pub use lifecycle::{
+    FixInNewTurnOutcome, FixInNewTurnResult, ManualReviewResult, ManualReviewStatus,
+    ReviewCancellationReason, ReviewContinuationTurn, ReviewDeliveryBatch, ReviewLifecycle,
+    ReviewLifecycleAction, ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent,
+    ReviewLifecycleState, ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
+    REVIEW_SUBSTANTIVE_ANSWER_CHARS,
+};
 pub use limits::{
     REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_DIFF_CHAR_CAP, REVIEW_DOCS_CHAR_CAP,
     REVIEW_FILE_READ_CHAR_CAP, REVIEW_FINAL_RESERVE_SECONDS, REVIEW_MAX_FILE_READS,
@@ -35,8 +47,9 @@ pub use limits::{
     REVIEW_TIMELINE_CHAR_CAP, REVIEW_TOTAL_INPUT_CHAR_CAP,
 };
 pub use merge::{
-    advance_generation, begin_run, cancel_pending_deliveries, complete_run, enforce_caps,
-    expire_deliveries, interrupt_running_runs, mark_delivered, record_decision, set_continuation,
+    advance_generation, begin_run, cancel_pending_deliveries, cancel_running_runs, complete_run,
+    enforce_caps, expire_deliveries, interrupt_running_runs, mark_delivered, rearm_open_deliveries,
+    record_decision, set_continuation, stale_pending_deliveries, start_continuations,
     BeginReviewRun, CompleteReviewRun, ReviewDecisionInput, ReviewRunOutcome,
 };
 pub use prompt::REVIEW_SYSTEM_PROMPT;

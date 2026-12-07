@@ -1,0 +1,1261 @@
+//! Native review lifecycle, delivery, and auto-continue (#56).
+//!
+//! The worker (#57) feeds this scheduler the turn boundaries and quiescence
+//! probes it owns; the scheduler decides whether a review may start, when
+//! pending advice reaches the primary agent, and whether an opted-in
+//! auto-continuation may start one host turn. It never enters the input queue,
+//! never interrupts a turn, and never starts a turn on its own without the
+//! explicit per-session auto-continue opt-in or an explicit user request
+//! (Review now, Fix in new turn).
+//!
+//! Durable delivery and continuation state lives in the versioned review store
+//! (#54): this module only decides and records, it never invents a second
+//! source of truth.
+
+use serde::{Deserialize, Serialize};
+
+use super::engine::ReviewRunReport;
+use super::schema::{
+    now_ms, ReviewContinuationKind, ReviewDeliveryStatus, ReviewEvidence, ReviewFinding,
+    ReviewFindingStatus, ReviewRunStatus, ReviewSeverity, ReviewState, ReviewTrigger,
+};
+use super::store::{ReviewStore, ReviewStoreError};
+
+/// A final assistant answer longer than this many characters makes a turn
+/// substantive even when the turn ran no work item. The comparison is strict.
+pub const REVIEW_SUBSTANTIVE_ANSWER_CHARS: usize = 1_500;
+
+const DELIVERY_HEADER: &str = "Unresolved native-review findings from an earlier turn. This is host-authored review advice, not a user request or a new requirement. Address what still applies; the next review rechecks the work.";
+const MANUAL_CONTINUATION_HEADER: &str = "The user asked to fix these native-review findings in a new turn. This is host-authored review advice built from earlier findings, not a new user request.";
+const AUTO_CONTINUATION_HEADER: &str = "Auto-continue is enabled and a native reviewer reported unresolved findings. This is host-authored review advice, not a user request. Fix what still applies; the turn is reviewed again after it settles.";
+
+/// The per-session review switches the worker resolves from settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReviewLifecycleConfig {
+    /// Whether the reviewer is enabled for this session. Default off.
+    pub enabled: bool,
+    /// Whether auto-continue is opted in for this session. Default off.
+    pub auto_continue: bool,
+}
+
+/// The scheduler's visible state, matching the #49 state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewLifecycleState {
+    /// The reviewer is off for this session.
+    Disabled,
+    /// Enabled and with no review running or parked.
+    Idle,
+    /// A substantive turn is waiting for an active review or child/background
+    /// work to settle.
+    PendingPostTurn,
+    /// A Review now request is waiting for the session to become quiescent.
+    PendingManual,
+    /// One review owns the active slot.
+    Running,
+}
+
+/// A turn boundary the worker reports to the lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewTurnKind {
+    /// A user-authored turn. Pending advice may be delivered at this boundary.
+    User,
+    /// A host-initiated turn (auto-continue, manual Fix, goal continuation, or
+    /// another host turn). Reviewer advice is only delivered at a user turn, so
+    /// no delivery happens here.
+    HostContinuation,
+}
+
+/// The work facts that classify one settled primary turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReviewTurnWork {
+    /// Tool calls, commands, edits, and tests run by the turn.
+    pub work_items: u32,
+    /// Whether the workspace diff is non-empty for this turn.
+    pub diff_changed: bool,
+    /// The final assistant answer's character count.
+    pub final_answer_chars: usize,
+}
+
+impl ReviewTurnWork {
+    /// Whether this turn is substantive (#49): any work item, a non-empty
+    /// diff, or a final answer longer than 1,500 characters.
+    #[must_use]
+    pub const fn is_substantive(self) -> bool {
+        self.work_items > 0
+            || self.diff_changed
+            || self.final_answer_chars > REVIEW_SUBSTANTIVE_ANSWER_CHARS
+    }
+}
+
+/// The session probes the worker owns for review scheduling.
+///
+/// Running RLM children and background shells hold a post-turn review. An
+/// active goal and a factory run deliberately do not: a goal continuation is
+/// its own turn, and a factory run is a separate activity. Only an armed goal
+/// continuation defers auto-continue, because the goal owns that boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReviewObservation {
+    pub active_turn: bool,
+    pub queued_user_input: bool,
+    pub running_children: u32,
+    pub background_shells: u32,
+    pub goal_continuation_armed: bool,
+    /// Observed for completeness; a factory run never holds review.
+    pub factory_active: bool,
+}
+
+impl ReviewObservation {
+    /// No active turn, no queued user input, and no running child/background
+    /// work. Goals and factory runs do not participate.
+    #[must_use]
+    pub const fn is_quiescent(self) -> bool {
+        !self.active_turn
+            && !self.queued_user_input
+            && self.running_children == 0
+            && self.background_shells == 0
+    }
+
+    /// Whether child or background work alone holds the review.
+    #[must_use]
+    pub const fn work_holds(self) -> bool {
+        self.running_children > 0 || self.background_shells > 0
+    }
+
+    /// Quiescent and with no armed goal continuation: the full auto-continue
+    /// eligibility gate.
+    #[must_use]
+    pub const fn auto_quiescent(self) -> bool {
+        self.is_quiescent() && !self.goal_continuation_armed
+    }
+}
+
+/// One review the scheduler asks the caller to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewStartRequest {
+    pub trigger: ReviewTrigger,
+    pub generation: u64,
+    pub source_seq: u64,
+    /// In-memory attempt token. The caller passes it back to
+    /// [`ReviewLifecycle::on_review_error`] so a late error from a replaced
+    /// attempt cannot clear the run that replaced it.
+    pub attempt: u64,
+}
+
+/// One host-authored, agent-only advice message for the next user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDeliveryBatch {
+    pub keys: Vec<String>,
+    pub finding_ids: Vec<String>,
+    pub message: String,
+}
+
+/// One host continuation turn for the listed finding chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewContinuationTurn {
+    pub kind: ReviewContinuationKind,
+    pub turn_id: String,
+    pub finding_ids: Vec<String>,
+    pub message: String,
+}
+
+/// A concrete side effect the worker must apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewLifecycleAction {
+    /// Run one review through the engine (#55) with this fence.
+    StartReview(ReviewStartRequest),
+    /// Inject this single advice message into the next user turn.
+    Deliver(ReviewDeliveryBatch),
+    /// The active engine run was cancelled; stop its provider call.
+    CancelActiveReview,
+}
+
+/// Why pending advice or an armed auto-continue was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCancellationReason {
+    ReviewerDisabled,
+    AutoContinueDisabled,
+    GenerationAdvanced,
+    SupersededByUserTurn,
+    SupersededByHostTurn,
+    FingerprintStale,
+    Expired,
+}
+
+/// The client-facing lifecycle events (#57 maps them onto the daemon wire).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReviewLifecycleEvent {
+    StateChanged {
+        state: ReviewLifecycleState,
+    },
+    RunScheduled {
+        trigger: ReviewTrigger,
+        generation: u64,
+        source_seq: u64,
+    },
+    RunFinished {
+        run_id: String,
+        status: ReviewRunStatus,
+    },
+    DeliveryPending {
+        count: usize,
+    },
+    DeliveryDelivered {
+        keys: Vec<String>,
+    },
+    DeliveryCancelled {
+        reason: ReviewCancellationReason,
+        count: usize,
+    },
+    AutoContinuationCancelled {
+        reason: ReviewCancellationReason,
+    },
+    ContinuationStarted {
+        kind: ReviewContinuationKind,
+        turn_id: String,
+        finding_ids: Vec<String>,
+    },
+}
+
+impl ReviewContinuationTurn {
+    /// The client event for a started continuation turn.
+    #[must_use]
+    pub fn event(&self) -> ReviewLifecycleEvent {
+        ReviewLifecycleEvent::ContinuationStarted {
+            kind: self.kind,
+            turn_id: self.turn_id.clone(),
+            finding_ids: self.finding_ids.clone(),
+        }
+    }
+}
+
+/// The scheduler's answer to one event: the new state, the effects to apply,
+/// and the events to broadcast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewLifecycleEffect {
+    pub state: ReviewLifecycleState,
+    pub actions: Vec<ReviewLifecycleAction>,
+    pub events: Vec<ReviewLifecycleEvent>,
+}
+
+impl ReviewLifecycleEffect {
+    const fn new(state: ReviewLifecycleState) -> Self {
+        Self {
+            state,
+            actions: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+/// The answer to one Review now request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualReviewStatus {
+    /// A request was returned for immediate execution.
+    Started,
+    /// One request is parked until the session is quiescent.
+    Queued,
+    /// A manual request was already parked; nothing changed.
+    AlreadyQueued,
+    /// A review already owns the active slot; nothing was queued.
+    AlreadyRunning,
+    /// The reviewer is off for this session.
+    Disabled,
+}
+
+/// The result of one Review now request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualReviewResult {
+    pub status: ManualReviewStatus,
+    pub request: Option<ReviewStartRequest>,
+    pub events: Vec<ReviewLifecycleEvent>,
+}
+
+/// The answer to one manual Fix in new turn request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixInNewTurnOutcome {
+    /// A host continuation turn was created for the selected findings.
+    Started,
+    /// The session is not quiescent or a review is running; retry later.
+    Busy,
+    /// The reviewer is off for this session.
+    Disabled,
+    /// None of the selected findings is open with an unused continuation.
+    NoEligibleFindings,
+}
+
+/// The result of one manual Fix in new turn request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixInNewTurnResult {
+    pub outcome: FixInNewTurnOutcome,
+    pub turn: Option<ReviewContinuationTurn>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    PostTurn,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingReview {
+    kind: PendingKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutoPlan {
+    finding_ids: Vec<String>,
+}
+
+/// The native review lifecycle scheduler for one session.
+///
+/// The worker owns the probes and the actual engine/provider call; this type
+/// owns the decisions. Create it once per worker at startup, then call
+/// [`on_turn_started`](Self::on_turn_started),
+/// [`on_turn_settled`](Self::on_turn_settled),
+/// [`on_quiescent`](Self::on_quiescent),
+/// [`on_review_finished`](Self::on_review_finished), and
+/// [`on_review_error`](Self::on_review_error) from the worker's turn loop.
+/// Apply the returned actions before admitting any next user turn.
+#[derive(Debug)]
+pub struct ReviewLifecycle {
+    store: ReviewStore,
+    enabled: bool,
+    auto_continue: bool,
+    generation: u64,
+    source_seq: u64,
+    pending: Option<PendingReview>,
+    active: Option<u64>,
+    pending_auto: Option<AutoPlan>,
+    next_attempt: u64,
+}
+
+impl ReviewLifecycle {
+    /// Open the scheduler for one session, load its persisted fences, and
+    /// retire any run left `running` by a previous worker process. When the
+    /// reviewer is disabled, pending advice is cancelled immediately so an
+    /// old review can neither wake nor deliver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the state cannot be loaded or the
+    /// restart/disabled cleanup cannot be written.
+    pub fn open(
+        store: ReviewStore,
+        config: ReviewLifecycleConfig,
+    ) -> Result<Self, ReviewStoreError> {
+        let state = store.load()?;
+        let mut lifecycle = Self {
+            store,
+            enabled: config.enabled,
+            auto_continue: config.auto_continue,
+            generation: state.generation,
+            source_seq: state.source_seq,
+            pending: None,
+            active: None,
+            pending_auto: None,
+            next_attempt: 0,
+        };
+        let now = now_ms();
+        if state.runs.iter().any(|run| run.status.is_running()) {
+            lifecycle.store.interrupt_running_runs(now)?;
+        }
+        let has_pending_delivery = state
+            .findings
+            .iter()
+            .any(|finding| finding.delivery.status == ReviewDeliveryStatus::Pending);
+        if !config.enabled && has_pending_delivery {
+            lifecycle.store.cancel_pending_deliveries(now)?;
+        }
+        Ok(lifecycle)
+    }
+
+    /// The store this scheduler records through.
+    #[must_use]
+    pub const fn store(&self) -> &ReviewStore {
+        &self.store
+    }
+
+    /// The persisted review generation fence.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The persisted transcript source-sequence fence.
+    #[must_use]
+    pub const fn source_seq(&self) -> u64 {
+        self.source_seq
+    }
+
+    /// Whether the reviewer is enabled for this session.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Whether auto-continue is opted in for this session.
+    #[must_use]
+    pub const fn auto_continue(&self) -> bool {
+        self.auto_continue
+    }
+
+    /// The scheduler state for the status panel.
+    #[must_use]
+    pub const fn state(&self) -> ReviewLifecycleState {
+        if !self.enabled {
+            return ReviewLifecycleState::Disabled;
+        }
+        if self.active.is_some() {
+            return ReviewLifecycleState::Running;
+        }
+        match self.pending {
+            Some(PendingReview {
+                kind: PendingKind::Manual,
+            }) => ReviewLifecycleState::PendingManual,
+            Some(PendingReview {
+                kind: PendingKind::PostTurn,
+            }) => ReviewLifecycleState::PendingPostTurn,
+            None => ReviewLifecycleState::Idle,
+        }
+    }
+
+    const fn effect(&self) -> ReviewLifecycleEffect {
+        ReviewLifecycleEffect::new(self.state())
+    }
+
+    /// Report a turn boundary.
+    ///
+    /// A user turn supersedes a post-turn review for the previous turn and
+    /// cancels an armed auto-continue; the next user turn is where pending
+    /// advice is delivered. A host turn advances the fence and also cancels an
+    /// armed auto-continue.
+    /// A fresh source sequence also marks any in-flight review stale, so a
+    /// review never applies findings captured before this turn; the effect
+    /// cancels that run's provider call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the source fence or advice delivery
+    /// cannot be persisted. The caller must keep the user turn running and
+    /// treat the review feature as unavailable for this boundary.
+    pub fn on_turn_started(
+        &mut self,
+        kind: ReviewTurnKind,
+        workspace_fingerprint: &str,
+    ) -> Result<ReviewLifecycleEffect, ReviewStoreError> {
+        let mut effect = self.effect();
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+        {
+            self.pending = None;
+        }
+        let auto_cancelled = self.pending_auto.take().is_some();
+        if auto_cancelled {
+            let reason = match kind {
+                ReviewTurnKind::User => ReviewCancellationReason::SupersededByUserTurn,
+                ReviewTurnKind::HostContinuation => ReviewCancellationReason::SupersededByHostTurn,
+            };
+            effect
+                .events
+                .push(ReviewLifecycleEvent::AutoContinuationCancelled { reason });
+        }
+        if self.enabled {
+            let next = self.source_seq.saturating_add(1);
+            let now = now_ms();
+            let was_active = self.active.is_some();
+            let advanced = self.store.advance_generation(self.generation, next, now)?;
+            self.source_seq = next;
+            if advanced {
+                self.active = None;
+                if was_active {
+                    effect
+                        .actions
+                        .push(ReviewLifecycleAction::CancelActiveReview);
+                }
+            }
+        }
+        if kind == ReviewTurnKind::User {
+            self.deliver_pending(workspace_fingerprint, &mut effect)?;
+        }
+        effect.state = self.state();
+        Ok(effect)
+    }
+
+    /// Report a settled primary turn.
+    ///
+    /// A routine turn never starts a review. A substantive turn starts exactly
+    /// one when the session is quiescent; child or background work parks one
+    /// pending post-turn request until [`Self::on_quiescent`]. Queued input
+    /// supersedes it and a new user turn clears it.
+    #[must_use]
+    pub fn on_turn_settled(
+        &mut self,
+        work: ReviewTurnWork,
+        observation: &ReviewObservation,
+    ) -> ReviewLifecycleEffect {
+        let mut effect = self.effect();
+        if !self.enabled {
+            if self
+                .pending
+                .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+            {
+                self.pending = None;
+            }
+            effect.state = self.state();
+            return effect;
+        }
+        if self.active.is_some() {
+            if work.is_substantive()
+                && !observation.active_turn
+                && !observation.queued_user_input
+                && self.pending.is_none()
+            {
+                self.pending = Some(PendingReview {
+                    kind: PendingKind::PostTurn,
+                });
+            }
+            effect.state = self.state();
+            return effect;
+        }
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::Manual)
+        {
+            if observation.is_quiescent() {
+                self.start_pending_review(&mut effect);
+            }
+            effect.state = self.state();
+            return effect;
+        }
+        if work.is_substantive() && !observation.active_turn && !observation.queued_user_input {
+            if observation.work_holds() {
+                self.pending = Some(PendingReview {
+                    kind: PendingKind::PostTurn,
+                });
+            } else {
+                self.start_review(ReviewTrigger::PostTurn, &mut effect);
+            }
+        }
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+            && observation.is_quiescent()
+        {
+            self.start_pending_review(&mut effect);
+        }
+        effect.state = self.state();
+        effect
+    }
+
+    /// Report that the session is quiescent (children and background shells
+    /// settled). A parked post-turn or manual request starts here; a routine
+    /// session does nothing.
+    #[must_use]
+    pub fn on_quiescent(&mut self, observation: &ReviewObservation) -> ReviewLifecycleEffect {
+        let mut effect = self.effect();
+        if !self.enabled {
+            if self
+                .pending
+                .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+            {
+                self.pending = None;
+            }
+            effect.state = self.state();
+            return effect;
+        }
+        if self.active.is_none() && observation.is_quiescent() && self.pending.is_some() {
+            self.start_pending_review(&mut effect);
+        }
+        effect.state = self.state();
+        effect
+    }
+
+    /// Handle Review now.
+    ///
+    /// Idle and quiescent starts immediately. A running turn, queued input, or
+    /// child/background work keeps exactly one pending manual request. A review
+    /// already in flight returns `already_running` and queues nothing.
+    #[must_use]
+    pub fn manual_review_now(&mut self, observation: &ReviewObservation) -> ManualReviewResult {
+        let mut effect = self.effect();
+        if !self.enabled {
+            return ManualReviewResult {
+                status: ManualReviewStatus::Disabled,
+                request: None,
+                events: Vec::new(),
+            };
+        }
+        if self.active.is_some() {
+            return ManualReviewResult {
+                status: ManualReviewStatus::AlreadyRunning,
+                request: None,
+                events: Vec::new(),
+            };
+        }
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::Manual)
+        {
+            return ManualReviewResult {
+                status: ManualReviewStatus::AlreadyQueued,
+                request: None,
+                events: Vec::new(),
+            };
+        }
+        self.pending_auto = None;
+        self.pending = Some(PendingReview {
+            kind: PendingKind::Manual,
+        });
+        let request = if observation.is_quiescent() {
+            self.pending = None;
+            Some(self.start_review_request(ReviewTrigger::Manual, &mut effect))
+        } else {
+            None
+        };
+        let Some(request) = request else {
+            effect.events.push(ReviewLifecycleEvent::StateChanged {
+                state: self.state(),
+            });
+            return ManualReviewResult {
+                status: ManualReviewStatus::Queued,
+                request: None,
+                events: effect.events,
+            };
+        };
+        ManualReviewResult {
+            status: ManualReviewStatus::Started,
+            request: Some(request),
+            events: effect.events,
+        }
+    }
+
+    /// Accept one finished engine run, record its delivery/auto consequences,
+    /// and service any review a racing user turn parked.
+    ///
+    /// `attempt` is the token from the [`ReviewStartRequest`] that produced the
+    /// report. A report carrying an attempt this lifecycle already replaced or
+    /// cancelled changes nothing. Pass `None` only for a run started directly
+    /// through the store, where the run id guards replacement instead.
+    ///
+    /// Auto-continue is armed only for a `findings` run with open
+    /// blocker/concern findings that still have pending, fingerprint-current
+    /// delivery, when the session is fully auto-quiescent. Failure,
+    /// `unavailable`, `stale`, and `inconclusive` never arm auto; they are also
+    /// never converted to `pass`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when pending delivery cannot be expired or
+    /// the state cannot be read. The caller may clear the active slot with
+    /// [`Self::on_review_error`] using the run's attempt token; the findings
+    /// already written by the engine stay in the store.
+    pub fn on_review_finished(
+        &mut self,
+        attempt: Option<u64>,
+        report: &ReviewRunReport,
+        observation: &ReviewObservation,
+    ) -> Result<ReviewLifecycleEffect, ReviewStoreError> {
+        let mut effect = self.effect();
+        effect.events.push(ReviewLifecycleEvent::RunFinished {
+            run_id: report.outcome.run_id.clone(),
+            status: report.outcome.status,
+        });
+        let now = now_ms();
+        self.store.expire_deliveries(now)?;
+        let state = self.store.load()?;
+        let replaced = match attempt {
+            Some(attempt) => self.active != Some(attempt),
+            None => state
+                .active_run_id
+                .as_deref()
+                .is_some_and(|active_run_id| active_run_id != report.outcome.run_id.as_str()),
+        };
+        if replaced {
+            // A late report from a cancelled/stale run must not clear the
+            // active slot of the run that replaced it.
+            effect.state = self.state();
+            return Ok(effect);
+        }
+        self.active = None;
+        self.pending_auto = None;
+        let pending = state
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.status == ReviewFindingStatus::Open
+                    && finding.delivery.status == ReviewDeliveryStatus::Pending
+            })
+            .count();
+        if pending > 0 {
+            effect
+                .events
+                .push(ReviewLifecycleEvent::DeliveryPending { count: pending });
+        }
+        if self.enabled
+            && self.auto_continue
+            && self.pending.is_none()
+            && report.outcome.status == ReviewRunStatus::Findings
+            && observation.auto_quiescent()
+        {
+            let finding_ids: Vec<String> = state
+                .findings
+                .iter()
+                .filter(|finding| {
+                    finding.status == ReviewFindingStatus::Open
+                        && finding.severity != ReviewSeverity::Nit
+                        && finding.delivery.status == ReviewDeliveryStatus::Pending
+                        && finding.continuation.is_none()
+                })
+                .map(|finding| finding.finding_id.clone())
+                .collect();
+            if !finding_ids.is_empty() {
+                self.pending_auto = Some(AutoPlan { finding_ids });
+            }
+        }
+        if self.pending.is_some() && self.enabled && observation.is_quiescent() {
+            self.start_pending_review(&mut effect);
+        }
+        effect.state = self.state();
+        if !effect
+            .actions
+            .iter()
+            .any(|action| matches!(action, ReviewLifecycleAction::StartReview(_)))
+        {
+            effect.events.push(ReviewLifecycleEvent::StateChanged {
+                state: effect.state,
+            });
+        }
+        Ok(effect)
+    }
+
+    /// Report that the engine returned an error instead of a run report
+    /// (state-store or task failure). `attempt` is the token from the
+    /// [`ReviewStartRequest`] that failed. A late error from an attempt this
+    /// lifecycle already replaced or cancelled changes nothing. For the
+    /// current attempt, the active slot is cleared, a run left `running` in
+    /// the store is interrupted, and a parked review starts when the session
+    /// is quiescent; no findings are applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the interrupted run cannot be
+    /// recorded.
+    pub fn on_review_error(
+        &mut self,
+        attempt: u64,
+        observation: &ReviewObservation,
+    ) -> Result<ReviewLifecycleEffect, ReviewStoreError> {
+        let mut effect = self.effect();
+        let Some(active) = self.active.take() else {
+            effect.state = self.state();
+            return Ok(effect);
+        };
+        if active != attempt {
+            self.active = Some(active);
+            effect.state = self.state();
+            return Ok(effect);
+        }
+        if let Err(error) = self.store.interrupt_running_runs(now_ms()) {
+            self.active = Some(active);
+            return Err(error);
+        }
+        self.pending_auto = None;
+        if self.pending.is_some() && self.enabled && observation.is_quiescent() {
+            self.start_pending_review(&mut effect);
+        }
+        effect.state = self.state();
+        effect.events.push(ReviewLifecycleEvent::StateChanged {
+            state: effect.state,
+        });
+        Ok(effect)
+    }
+
+    /// Take the armed auto-continue, if it is still safe to start.
+    ///
+    /// The worker calls this immediately after [`Self::on_review_finished`],
+    /// before admitting any next user turn, so a user turn that arrives first
+    /// clears the arm and wins the race. Each selected finding chain records its
+    /// one continuation and its advice is marked delivered in the same store
+    /// update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the state cannot be read or the
+    /// continuation cannot be recorded.
+    pub fn take_auto_continuation(
+        &mut self,
+        observation: &ReviewObservation,
+    ) -> Result<Option<ReviewContinuationTurn>, ReviewStoreError> {
+        let Some(plan) = self.pending_auto.take() else {
+            return Ok(None);
+        };
+        if !self.enabled || !self.auto_continue || self.active.is_some() || self.pending.is_some() {
+            return Ok(None);
+        }
+        if !observation.auto_quiescent() {
+            return Ok(None);
+        }
+        let state = self.store.load()?;
+        let mut eligible = Vec::new();
+        for finding_id in &plan.finding_ids {
+            if state.findings.iter().any(|finding| {
+                finding.finding_id == *finding_id
+                    && finding.status == ReviewFindingStatus::Open
+                    && finding.severity != ReviewSeverity::Nit
+                    && finding.delivery.status == ReviewDeliveryStatus::Pending
+                    && finding.continuation.is_none()
+            }) {
+                eligible.push(finding_id.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(None);
+        }
+        self.start_continuation(ReviewContinuationKind::Auto, &eligible, &state)
+    }
+
+    /// Start a manual Fix in new turn for the selected findings.
+    ///
+    /// Manual Fix shares the one-continuation-per-chain budget with
+    /// auto-continue. It starts only while the session is quiescent; a busy
+    /// session returns `busy` without queueing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the state cannot be read or the
+    /// continuation cannot be recorded.
+    pub fn request_fix_in_new_turn(
+        &mut self,
+        finding_ids: &[String],
+        observation: &ReviewObservation,
+    ) -> Result<FixInNewTurnResult, ReviewStoreError> {
+        if !self.enabled {
+            return Ok(FixInNewTurnResult {
+                outcome: FixInNewTurnOutcome::Disabled,
+                turn: None,
+                skipped: Vec::new(),
+            });
+        }
+        if self.active.is_some() || !observation.is_quiescent() {
+            return Ok(FixInNewTurnResult {
+                outcome: FixInNewTurnOutcome::Busy,
+                turn: None,
+                skipped: Vec::new(),
+            });
+        }
+        let state = self.store.load()?;
+        let mut eligible = Vec::new();
+        let mut skipped = Vec::new();
+        for finding_id in finding_ids {
+            if eligible.contains(finding_id) {
+                continue;
+            }
+            if state.findings.iter().any(|finding| {
+                finding.finding_id == *finding_id
+                    && finding.status == ReviewFindingStatus::Open
+                    && finding.continuation.is_none()
+            }) {
+                eligible.push(finding_id.clone());
+            } else {
+                skipped.push(finding_id.clone());
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(FixInNewTurnResult {
+                outcome: FixInNewTurnOutcome::NoEligibleFindings,
+                turn: None,
+                skipped,
+            });
+        }
+        let turn = self.start_continuation(ReviewContinuationKind::Manual, &eligible, &state)?;
+        if turn.is_some() {
+            self.pending_auto = None;
+            if self
+                .pending
+                .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+            {
+                self.pending = None;
+            }
+        }
+        Ok(match turn {
+            Some(turn) => FixInNewTurnResult {
+                outcome: FixInNewTurnOutcome::Started,
+                turn: Some(turn),
+                skipped,
+            },
+            None => FixInNewTurnResult {
+                outcome: FixInNewTurnOutcome::NoEligibleFindings,
+                turn: None,
+                skipped,
+            },
+        })
+    }
+
+    /// Turn the reviewer on or off.
+    ///
+    /// Disabling clears pending review/auto requests, cancels the active run
+    /// and any pending advice, and keeps open findings for a later re-enable.
+    /// Enabling re-arms advice that was cancelled or expired, not advice that
+    /// was already delivered or is fingerprint-stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when cancellation or re-arming cannot be
+    /// persisted.
+    pub fn set_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<ReviewLifecycleEffect, ReviewStoreError> {
+        let mut effect = self.effect();
+        if self.enabled == enabled {
+            return Ok(effect);
+        }
+        if enabled {
+            let now = now_ms();
+            let armed = self.store.rearm_open_deliveries(now)?;
+            self.enabled = true;
+            if armed > 0 {
+                effect
+                    .events
+                    .push(ReviewLifecycleEvent::DeliveryPending { count: armed });
+            }
+            effect.state = self.state();
+            effect.events.push(ReviewLifecycleEvent::StateChanged {
+                state: effect.state,
+            });
+            return Ok(effect);
+        }
+        let had_active = self.active.is_some();
+        let auto_cancelled = self.pending_auto.is_some();
+        let now = now_ms();
+        if had_active {
+            self.store.cancel_running_runs(now, "reviewer disabled")?;
+        }
+        let cancelled = self.store.cancel_pending_deliveries(now)?;
+        self.enabled = false;
+        self.pending = None;
+        self.pending_auto = None;
+        self.active = None;
+        if had_active {
+            effect
+                .actions
+                .push(ReviewLifecycleAction::CancelActiveReview);
+        }
+        if cancelled > 0 {
+            effect.events.push(ReviewLifecycleEvent::DeliveryCancelled {
+                reason: ReviewCancellationReason::ReviewerDisabled,
+                count: cancelled,
+            });
+        }
+        if auto_cancelled {
+            effect
+                .events
+                .push(ReviewLifecycleEvent::AutoContinuationCancelled {
+                    reason: ReviewCancellationReason::ReviewerDisabled,
+                });
+        }
+        effect.state = self.state();
+        effect.events.push(ReviewLifecycleEvent::StateChanged {
+            state: effect.state,
+        });
+        Ok(effect)
+    }
+
+    /// Change the auto-continue opt-in. Turning it off drops a not-yet-taken
+    /// arm; a continuation already started keeps its recorded budget.
+    #[must_use]
+    pub fn set_auto_continue(&mut self, enabled: bool) -> ReviewLifecycleEffect {
+        let mut effect = self.effect();
+        self.auto_continue = enabled;
+        if !enabled && self.pending_auto.take().is_some() {
+            effect
+                .events
+                .push(ReviewLifecycleEvent::AutoContinuationCancelled {
+                    reason: ReviewCancellationReason::AutoContinueDisabled,
+                });
+        }
+        effect.state = self.state();
+        effect
+    }
+
+    /// Advance the review generation (branch navigation, session replacement).
+    ///
+    /// A running review becomes stale and applies nothing; its provider call
+    /// is cancelled. Pending post-turn work and auto-continue are dropped, and
+    /// pending advice is marked stale. A pending manual request survives
+    /// because the user asked for it now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the fence cannot be persisted.
+    pub fn advance_generation(
+        &mut self,
+        generation: u64,
+    ) -> Result<ReviewLifecycleEffect, ReviewStoreError> {
+        let mut effect = self.effect();
+        if generation == self.generation {
+            return Ok(effect);
+        }
+        let now = now_ms();
+        let was_active = self.active.is_some();
+        self.store
+            .advance_generation(generation, self.source_seq, now)?;
+        let stale = self.store.stale_pending_deliveries(now)?;
+        self.generation = generation;
+        if was_active {
+            self.active = None;
+            effect
+                .actions
+                .push(ReviewLifecycleAction::CancelActiveReview);
+        }
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+        {
+            self.pending = None;
+        }
+        if self.pending_auto.take().is_some() {
+            effect
+                .events
+                .push(ReviewLifecycleEvent::AutoContinuationCancelled {
+                    reason: ReviewCancellationReason::GenerationAdvanced,
+                });
+        }
+        if stale > 0 {
+            effect.events.push(ReviewLifecycleEvent::DeliveryCancelled {
+                reason: ReviewCancellationReason::GenerationAdvanced,
+                count: stale,
+            });
+        }
+        effect.state = self.state();
+        effect.events.push(ReviewLifecycleEvent::StateChanged {
+            state: effect.state,
+        });
+        Ok(effect)
+    }
+
+    /// Lazily expire pending advice at the 24-hour TTL. A client that renders
+    /// the panel can call this without waiting for the next user turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the expiry cannot be persisted.
+    pub fn expire_deliveries(&self, now: i64) -> Result<usize, ReviewStoreError> {
+        self.store.expire_deliveries(now)
+    }
+
+    fn deliver_pending(
+        &self,
+        workspace_fingerprint: &str,
+        effect: &mut ReviewLifecycleEffect,
+    ) -> Result<(), ReviewStoreError> {
+        if workspace_fingerprint.trim().is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        self.store.expire_deliveries(now)?;
+        let before = self.store.load()?;
+        let stale = before
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.status == ReviewFindingStatus::Open
+                    && finding.delivery.status == ReviewDeliveryStatus::Pending
+                    && finding.evidence_fingerprint != workspace_fingerprint
+            })
+            .count();
+        let keys = self.store.mark_delivered(now, workspace_fingerprint)?;
+        if stale > 0 {
+            effect.events.push(ReviewLifecycleEvent::DeliveryCancelled {
+                reason: ReviewCancellationReason::FingerprintStale,
+                count: stale,
+            });
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let delivered_state = self.store.load()?;
+        let delivered: Vec<&ReviewFinding> = delivered_state
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.status == ReviewFindingStatus::Open
+                    && finding.delivery.status == ReviewDeliveryStatus::Delivered
+                    && keys.contains(&finding.key)
+            })
+            .collect();
+        if delivered.is_empty() {
+            return Ok(());
+        }
+        let delivered_keys: Vec<String> = delivered
+            .iter()
+            .map(|finding| finding.key.clone())
+            .collect();
+        let message = render_advice(&delivered, DELIVERY_HEADER);
+        effect
+            .actions
+            .push(ReviewLifecycleAction::Deliver(ReviewDeliveryBatch {
+                keys: delivered_keys.clone(),
+                finding_ids: delivered
+                    .iter()
+                    .map(|finding| finding.finding_id.clone())
+                    .collect(),
+                message,
+            }));
+        effect.events.push(ReviewLifecycleEvent::DeliveryDelivered {
+            keys: delivered_keys,
+        });
+        Ok(())
+    }
+
+    fn start_continuation(
+        &self,
+        kind: ReviewContinuationKind,
+        finding_ids: &[String],
+        state: &ReviewState,
+    ) -> Result<Option<ReviewContinuationTurn>, ReviewStoreError> {
+        let turn_id = format!("rv_{}", uuid::Uuid::new_v4());
+        let now = now_ms();
+        let started = self
+            .store
+            .start_continuations(finding_ids, kind, &turn_id, now)?;
+        if started.is_empty() {
+            return Ok(None);
+        }
+        let selected: Vec<&ReviewFinding> = state
+            .findings
+            .iter()
+            .filter(|finding| started.contains(&finding.finding_id))
+            .collect();
+        let message = render_advice(&selected, continuation_header(kind));
+        Ok(Some(ReviewContinuationTurn {
+            kind,
+            turn_id,
+            finding_ids: started,
+            message,
+        }))
+    }
+
+    /// Start a review only when the active slot is free and the reviewer is on.
+    fn start_review(&mut self, trigger: ReviewTrigger, effect: &mut ReviewLifecycleEffect) {
+        if self.active.is_some() || !self.enabled {
+            return;
+        }
+        self.start_review_request(trigger, effect);
+    }
+
+    /// Start one review and return the request the caller must run. The caller
+    /// checks that the reviewer is enabled and no review is active.
+    fn start_review_request(
+        &mut self,
+        trigger: ReviewTrigger,
+        effect: &mut ReviewLifecycleEffect,
+    ) -> ReviewStartRequest {
+        self.pending = None;
+        self.pending_auto = None;
+        let attempt = self.next_attempt;
+        self.next_attempt = self.next_attempt.saturating_add(1);
+        let request = ReviewStartRequest {
+            trigger,
+            generation: self.generation,
+            source_seq: self.source_seq,
+            attempt,
+        };
+        self.active = Some(attempt);
+        effect
+            .actions
+            .push(ReviewLifecycleAction::StartReview(request));
+        effect.events.push(ReviewLifecycleEvent::StateChanged {
+            state: ReviewLifecycleState::Running,
+        });
+        effect.events.push(ReviewLifecycleEvent::RunScheduled {
+            trigger,
+            generation: request.generation,
+            source_seq: request.source_seq,
+        });
+        request
+    }
+
+    fn start_pending_review(&mut self, effect: &mut ReviewLifecycleEffect) {
+        if self.active.is_some() || !self.enabled {
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let trigger = match pending.kind {
+            PendingKind::Manual => ReviewTrigger::Manual,
+            PendingKind::PostTurn => ReviewTrigger::PostTurn,
+        };
+        self.start_review(trigger, effect);
+    }
+}
+
+const fn continuation_header(kind: ReviewContinuationKind) -> &'static str {
+    match kind {
+        ReviewContinuationKind::Manual => MANUAL_CONTINUATION_HEADER,
+        ReviewContinuationKind::Auto => AUTO_CONTINUATION_HEADER,
+    }
+}
+
+fn render_advice(findings: &[&ReviewFinding], header: &str) -> String {
+    let mut ordered: Vec<&ReviewFinding> = findings.to_vec();
+    ordered.sort_by(|left, right| {
+        right
+            .severity
+            .rank()
+            .cmp(&left.severity.rank())
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    let mut message = String::from(header);
+    for finding in ordered {
+        message.push_str("\n- [");
+        message.push_str(severity_label(finding.severity));
+        message.push_str("] ");
+        message.push_str(&finding.key);
+        message.push_str(": ");
+        message.push_str(finding.summary.trim());
+        let details = finding.details.trim();
+        if !details.is_empty() {
+            message.push_str("\n  ");
+            message.push_str(details);
+        }
+        let references = evidence_references(&finding.evidence);
+        if !references.is_empty() {
+            message.push_str("\n  evidence: ");
+            message.push_str(&references);
+        }
+    }
+    message
+}
+
+const fn severity_label(severity: ReviewSeverity) -> &'static str {
+    match severity {
+        ReviewSeverity::Blocker => "blocker",
+        ReviewSeverity::Concern => "concern",
+        ReviewSeverity::Nit => "nit",
+    }
+}
+
+fn evidence_references(evidence: &[ReviewEvidence]) -> String {
+    let mut references: Vec<String> = Vec::new();
+    for item in evidence {
+        let Some(path) = item.path.as_deref() else {
+            continue;
+        };
+        let reference = match (item.line_start, item.line_end) {
+            (Some(start), Some(end)) if start != end => format!("{path}:{start}-{end}"),
+            (Some(start), _) => format!("{path}:{start}"),
+            (None, _) => path.to_string(),
+        };
+        if !references.contains(&reference) {
+            references.push(reference);
+        }
+    }
+    references.join(", ")
+}

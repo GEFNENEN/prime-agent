@@ -252,6 +252,25 @@ impl ReviewStore {
         self.update(|state| Ok(merge::mark_delivered(state, now, current_fingerprint)))
     }
 
+    /// Mark pending advice stale after a review generation change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn stale_pending_deliveries(&self, now: i64) -> Result<usize, ReviewStoreError> {
+        self.update(|state| Ok(merge::stale_pending_deliveries(state, now)))
+    }
+
+    /// Re-arm cancelled or expired advice for open findings after re-enabling
+    /// the reviewer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn rearm_open_deliveries(&self, now: i64) -> Result<usize, ReviewStoreError> {
+        self.update(|state| Ok(merge::rearm_open_deliveries(state, now)))
+    }
+
     /// Cancel pending delivery (reviewer off).
     ///
     /// # Errors
@@ -275,6 +294,39 @@ impl ReviewStore {
         now: i64,
     ) -> Result<(), ReviewStoreError> {
         self.update(|state| merge::set_continuation(state, finding_id, kind, run_id, turn_id, now))
+    }
+
+    /// Record one host continuation turn for several chains and mark their
+    /// advice delivered in the same locked update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn start_continuations(
+        &self,
+        finding_ids: &[String],
+        kind: ReviewContinuationKind,
+        turn_id: &str,
+        now: i64,
+    ) -> Result<Vec<String>, ReviewStoreError> {
+        self.update(|state| {
+            Ok(merge::start_continuations(
+                state,
+                finding_ids,
+                kind,
+                turn_id,
+                now,
+            ))
+        })
+    }
+
+    /// Cancel the one active run (reviewer off) without applying anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn cancel_running_runs(&self, now: i64, reason: &str) -> Result<usize, ReviewStoreError> {
+        self.update(|state| Ok(merge::cancel_running_runs(state, now, reason)))
     }
 
     /// On daemon restart, a running run with no live process becomes

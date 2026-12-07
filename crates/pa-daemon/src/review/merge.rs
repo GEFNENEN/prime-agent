@@ -37,7 +37,7 @@ pub struct BeginReviewRun {
 pub struct CompleteReviewRun {
     pub run_id: String,
     /// A terminal status: `Pass`, `Findings`, `Inconclusive`, `Failed`,
-    /// `Unavailable`, or `Stale`.
+    /// `Unavailable`, `Stale`, `Cancelled`, or `Interrupted`.
     pub status: ReviewRunStatus,
     pub summary: Option<String>,
     pub provider: Option<String>,
@@ -593,6 +593,26 @@ pub fn mark_delivered(state: &mut ReviewState, now: i64, current_fingerprint: &s
     delivered
 }
 
+/// Mark every open finding's pending advice stale after the review generation
+/// moved. The finding stays open; the next review may re-raise it with fresh
+/// evidence.
+pub fn stale_pending_deliveries(state: &mut ReviewState, now: i64) -> usize {
+    let mut stale = 0;
+    for finding in &mut state.findings {
+        if finding.status == ReviewFindingStatus::Open
+            && finding.delivery.status == ReviewDeliveryStatus::Pending
+        {
+            finding.delivery.status = ReviewDeliveryStatus::Stale;
+            finding.delivery.expires_at = None;
+            stale += 1;
+        }
+    }
+    if stale > 0 {
+        touch(state, now);
+    }
+    stale
+}
+
 /// Reviewer off or an explicit cancellation: clear pending delivery without
 /// touching the findings.
 pub fn cancel_pending_deliveries(state: &mut ReviewState, now: i64) -> usize {
@@ -607,6 +627,29 @@ pub fn cancel_pending_deliveries(state: &mut ReviewState, now: i64) -> usize {
         touch(state, now);
     }
     cancelled
+}
+
+/// Re-arm agent advice for open findings after the reviewer is re-enabled.
+/// Only delivery that was cancelled (never delivered) or expired is re-armed;
+/// delivered and fingerprint-stale advice waits for a fresh review.
+pub fn rearm_open_deliveries(state: &mut ReviewState, now: i64) -> usize {
+    let mut armed = 0;
+    for finding in &mut state.findings {
+        if finding.status == ReviewFindingStatus::Open
+            && matches!(
+                finding.delivery.status,
+                ReviewDeliveryStatus::NotDelivered | ReviewDeliveryStatus::Expired
+            )
+        {
+            let run_id = finding.delivery.raised_run_id.clone().unwrap_or_default();
+            arm_delivery(finding, &run_id, now);
+            armed += 1;
+        }
+    }
+    if armed > 0 {
+        touch(state, now);
+    }
+    armed
 }
 
 /// Record the one host continuation a chain may receive. The record is copied
@@ -640,6 +683,71 @@ pub fn set_continuation(
         turn_id,
     });
     Ok(())
+}
+
+/// Record one host continuation turn for several finding chains in one atomic
+/// update, and mark their pending advice delivered in the same step. Findings
+/// that are not open, already have a continuation, or do not exist are skipped,
+/// so a chain can never consume the one-turn budget twice.
+#[must_use]
+pub fn start_continuations(
+    state: &mut ReviewState,
+    finding_ids: &[String],
+    kind: ReviewContinuationKind,
+    turn_id: &str,
+    now: i64,
+) -> Vec<String> {
+    let mut started = Vec::new();
+    for finding_id in finding_ids {
+        let Some(index) = find_finding_by_id(state, finding_id) else {
+            continue;
+        };
+        if state.findings[index].status != ReviewFindingStatus::Open
+            || state.findings[index].continuation.is_some()
+        {
+            continue;
+        }
+        let finding = &mut state.findings[index];
+        let raised_run_id = finding.delivery.raised_run_id.clone();
+        finding.continuation = Some(ReviewContinuation {
+            kind,
+            at: now,
+            run_id: raised_run_id,
+            turn_id: Some(turn_id.to_string()),
+        });
+        if finding.delivery.status != ReviewDeliveryStatus::Delivered {
+            finding.delivery.status = ReviewDeliveryStatus::Delivered;
+            finding.delivery.delivered_at = Some(now);
+            finding.delivery.expires_at = None;
+            finding.delivery.delivered_count = finding.delivery.delivered_count.saturating_add(1);
+        }
+        started.push(finding_id.clone());
+    }
+    if !started.is_empty() {
+        touch(state, now);
+    }
+    started
+}
+
+/// Cancel the one active run without applying anything. The engine's late
+/// completion is idempotent for a terminal run, so a disabled reviewer can
+/// never land findings.
+pub fn cancel_running_runs(state: &mut ReviewState, now: i64, reason: &str) -> usize {
+    let mut cancelled = 0;
+    for run in &mut state.runs {
+        if run.status.is_running() {
+            run.status = ReviewRunStatus::Cancelled;
+            run.finished_at = Some(now);
+            run.error = Some(reason.to_string());
+            run.applied_revision = None;
+            cancelled += 1;
+        }
+    }
+    if cancelled > 0 {
+        touch(state, now);
+        state.active_run_id = None;
+    }
+    cancelled
 }
 
 /// Enforce the retention caps before a write: 50 runs, 200 closed findings,
