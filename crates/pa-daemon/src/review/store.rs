@@ -287,6 +287,33 @@ impl ReviewStore {
         self.update(|state| Ok(merge::interrupt_running_runs(state, now)))
     }
 
+    /// Record the workspace fingerprint accepted by a completed review.
+    /// The lifecycle (#56) compares it with the current worktree before
+    /// delivering findings; a pass updates it too, because the next review
+    /// is diffed from the last accepted input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn set_workspace_fingerprint(
+        &self,
+        fingerprint: &str,
+        now: i64,
+    ) -> Result<bool, ReviewStoreError> {
+        if fingerprint.trim().is_empty() {
+            return Ok(false);
+        }
+        self.update(|state| {
+            if state.workspace_fingerprint.as_deref() == Some(fingerprint) {
+                return Ok(false);
+            }
+            state.revision = state.revision.saturating_add(1);
+            state.updated_at = now;
+            state.workspace_fingerprint = Some(fingerprint.to_string());
+            Ok(true)
+        })
+    }
+
     /// The current time in the schema's epoch-millisecond unit.
     #[must_use]
     pub fn now() -> i64 {
