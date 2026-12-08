@@ -105,6 +105,7 @@ pub(super) struct ModelResolutionWarning {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct CreateSessionResources {
     pub(crate) system_prompt: Option<String>,
+    pub(crate) prepend_system_prompt: Vec<String>,
     pub(crate) append_system_prompt: Vec<String>,
     pub(crate) skills: Vec<String>,
     pub(crate) prompt_templates: Vec<String>,

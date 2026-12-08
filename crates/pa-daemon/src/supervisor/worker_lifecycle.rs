@@ -289,6 +289,7 @@ impl Supervisor {
             // re-registers idempotently either way).
             "spawnedByRequestId",
             "systemPrompt",
+            "prependSystemPrompt",
             "appendSystemPrompt",
             "skills",
             "promptTemplates",

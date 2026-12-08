@@ -33,6 +33,8 @@ pub struct SessionEngineConfig {
     pub stream_fn: Option<StreamFn>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
+    /// Explicit prepend-system-prompt sources from the host; overrides file discovery.
+    pub prepend_system_prompt: Vec<String>,
     /// Explicit append-system-prompt sources from the host; overrides file discovery.
     pub prompt_guidelines: Vec<String>,
     /// In-memory when None.
@@ -183,8 +185,8 @@ pub struct SessionEngine {
 /// (the image-input line, the per-model prompt extras) change.
 struct SystemPromptInputs {
     settings: crate::settings::SettingsManager,
-    /// Only the prompt fields: the replacement prompt, the appended
-    /// prompt, and the AGENTS.md context files.
+    /// Only the prompt fields: the prepended prompt, the replacement
+    /// prompt, the appended prompt, and the AGENTS.md context files.
     resources: crate::resources::LoadedResources,
     skills: Vec<crate::skills::Skill>,
     selected_tools: Vec<String>,
@@ -387,6 +389,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         no_prompt_templates: false,
         no_context_files: false,
         system_prompt: config.custom_system_prompt.clone(),
+        prepend_system_prompt: config.prepend_system_prompt.clone(),
         append_system_prompt: config.prompt_guidelines.clone(),
         ..Default::default()
     })?;
@@ -668,6 +671,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         resources: crate::resources::LoadedResources {
             agents_files: resources.agents_files.clone(),
             system_prompt: resources.system_prompt.clone(),
+            prepend_system_prompt: resources.prepend_system_prompt.clone(),
             append_system_prompt: resources.append_system_prompt.clone(),
             ..Default::default()
         },
@@ -1359,6 +1363,9 @@ mod tests;
 
 #[cfg(test)]
 mod append_system_tests;
+
+#[cfg(test)]
+mod prepend_system_tests;
 
 #[cfg(test)]
 mod billed_row_tests;

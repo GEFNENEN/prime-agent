@@ -24,7 +24,11 @@ pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
 /// Value flags whose free-form text may legitimately start with a dash.
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option (YAML frontmatter).
-const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
+const PROMPT_VALUE_FLAGS: [&str; 3] = [
+    "--system-prompt",
+    "--prepend-system-prompt",
+    "--append-system-prompt",
+];
 
 /// Marker argv token that re-enables internal runtime-only flags
 /// (`--export`, `--list-models`) after the public command rewrite.
@@ -151,6 +155,7 @@ pub struct Args {
     pub api_key: Option<String>,
     pub cwd: Option<String>,
     pub system_prompt: Option<String>,
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
     pub continue_: bool,
@@ -319,6 +324,10 @@ pub fn parse_args(args: &[String]) -> Args {
             "--api-key" => result.api_key = Some(require_value!(arg)),
             "--cwd" => result.cwd = Some(require_value!(arg)),
             "--system-prompt" => result.system_prompt = Some(require_value!(arg)),
+            "--prepend-system-prompt" => {
+                let value = require_value!(arg);
+                result.prepend_system_prompt.push(value);
+            }
             "--append-system-prompt" => {
                 let value = require_value!(arg);
                 result.append_system_prompt.push(value);
@@ -572,6 +581,20 @@ mod tests {
         assert!(parse(&["--resume="]).resume_bare);
         // A selector starting with - or @ stays bare.
         assert!(parse(&["-r", "-x"]).resume_bare);
+    }
+
+    #[test]
+    fn prepend_system_prompt_is_repeatable_and_accepts_yaml_text() {
+        let parsed = parse(&[
+            "--prepend-system-prompt",
+            "---\nfirst: true",
+            "--prepend-system-prompt",
+            "SECOND",
+        ]);
+        assert_eq!(
+            parsed.prepend_system_prompt,
+            vec!["---\nfirst: true", "SECOND"]
+        );
     }
 
     #[test]

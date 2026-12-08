@@ -157,6 +157,7 @@ pub(crate) async fn build_faux_engine_with(
             stream_fn: Some(stream_fn),
             tools: super::builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
+            prepend_system_prompt: config.prepend_system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
             session_manager,
             extra_host_handlers,

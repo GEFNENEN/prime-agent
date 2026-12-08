@@ -50,6 +50,7 @@ async fn scripted_engine(
         stream_fn: Some(provider.stream_fn()),
         tools: vec![],
         custom_system_prompt: None,
+        prepend_system_prompt: vec![],
         prompt_guidelines: vec![],
         session_manager: None,
         extra_host_handlers: None,

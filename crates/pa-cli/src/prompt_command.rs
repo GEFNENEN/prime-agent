@@ -294,6 +294,18 @@ mod tests {
     }
 
     #[test]
+    fn the_dump_carries_the_discovered_prepended_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(pa_core::settings::CONFIG_DIR_NAME);
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("PREPEND_SYSTEM.md"), "Project preamble.").unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let (breakdown, _) =
+            assemble_breakdown(dir.path(), agent_dir.path(), Some(TEXT_MODEL)).unwrap();
+        assert!(breakdown.assembled.starts_with("Project preamble."));
+    }
+
+    #[test]
     fn the_dump_carries_the_discovered_appended_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join(pa_core::settings::CONFIG_DIR_NAME);

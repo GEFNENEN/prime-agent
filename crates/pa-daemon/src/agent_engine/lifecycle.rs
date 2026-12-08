@@ -1326,6 +1326,7 @@ impl AgentSessionEngine {
             // Model tools: `python_repl` only; the engine adds the kernel-backed `python_repl` tool itself.
             tools: vec![],
             custom_system_prompt: create_resources.system_prompt,
+            prepend_system_prompt: create_resources.prepend_system_prompt,
             prompt_guidelines: create_resources.append_system_prompt,
             session_manager: Some(session_manager),
             extra_host_handlers: self.extra_host_handlers(),

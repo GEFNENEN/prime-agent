@@ -273,6 +273,9 @@ pub(crate) fn headless_daemon_create(
     if let Some(system_prompt) = &config.system_prompt {
         create_config["systemPrompt"] = serde_json::json!(system_prompt);
     }
+    if !config.prepend_system_prompt.is_empty() {
+        create_config["prependSystemPrompt"] = serde_json::json!(config.prepend_system_prompt);
+    }
     if !config.append_system_prompt.is_empty() {
         create_config["appendSystemPrompt"] = serde_json::json!(config.append_system_prompt);
     }
@@ -1022,6 +1025,7 @@ pub(crate) async fn build_headless_engine_with(
             stream_fn: Some(stream_fn),
             tools: builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
+            prepend_system_prompt: config.prepend_system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
             session_manager: Some(session_manager),
             extra_host_handlers,

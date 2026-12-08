@@ -86,6 +86,8 @@ pub struct LoadedResources {
     pub prompts: Vec<PromptTemplate>,
     pub agents_files: Vec<ContextFile>,
     pub system_prompt: Option<String>,
+    /// Prepended system-prompt contents, inserted before every other layer.
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
 }
 
@@ -107,6 +109,8 @@ pub struct ResourceLoaderOptions {
     pub no_prompt_templates: bool,
     pub no_context_files: bool,
     pub system_prompt: Option<String>,
+    /// Explicit prepend-system-prompt sources; overrides file discovery.
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
 }
 
@@ -267,6 +271,20 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
     });
     resources.system_prompt = system_source.and_then(|source| resolve_prompt_input(&source));
 
+    // Prepend system prompt: explicit sources or discovered file.
+    let prepend_sources: Vec<String> = if options.prepend_system_prompt.is_empty() {
+        discover_prepend_system_prompt_file(&options.cwd, &options.agent_dir)
+            .map(|path| path.to_string_lossy().to_string())
+            .into_iter()
+            .collect()
+    } else {
+        options.prepend_system_prompt.clone()
+    };
+    resources.prepend_system_prompt = prepend_sources
+        .iter()
+        .filter_map(|source| resolve_prompt_input(source))
+        .collect();
+
     // Append system prompt: explicit sources or discovered file.
     let append_sources: Vec<String> = if options.append_system_prompt.is_empty() {
         discover_append_system_prompt_file(&options.cwd, &options.agent_dir)
@@ -329,6 +347,22 @@ pub fn discover_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathB
         return Some(project);
     }
     let global = agent_dir.join("SYSTEM.md");
+    if global.exists() {
+        return Some(global);
+    }
+    None
+}
+
+/// `cwd/{CONFIG_DIR_NAME}/PREPEND_SYSTEM.md` then `agentDir/PREPEND_SYSTEM.md`.
+#[must_use]
+pub fn discover_prepend_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
+    let project = cwd
+        .join(crate::settings::CONFIG_DIR_NAME)
+        .join("PREPEND_SYSTEM.md");
+    if project.exists() {
+        return Some(project);
+    }
+    let global = agent_dir.join("PREPEND_SYSTEM.md");
     if global.exists() {
         return Some(global);
     }

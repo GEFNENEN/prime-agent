@@ -473,6 +473,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
                 "Replace the default system prompt",
             ),
             (
+                "--prepend-system-prompt <text>",
+                "Prepend to the system prompt (repeatable)",
+            ),
+            (
                 "--append-system-prompt <text>",
                 "Append to the system prompt (repeatable)",
             ),

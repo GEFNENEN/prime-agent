@@ -318,6 +318,7 @@ mod tests {
                     stream_fn: Some(stream_fn),
                     tools: Vec::new(),
                     custom_system_prompt: None,
+                    prepend_system_prompt: Vec::new(),
                     prompt_guidelines: Vec::new(),
                     session_manager: Some(session_manager),
                     extra_host_handlers: None,

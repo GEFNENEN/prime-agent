@@ -55,8 +55,8 @@ impl PromptSegment {
 
 /// The assembled prompt plus its per-layer breakdown. `cached_prefix_len` is
 /// the byte length of the static prefix: `assembled[..cached_prefix_len]` is
-/// byte-identical across every session that shares the same custom-prompt
-/// and model-selection inputs.
+/// byte-identical across every session that shares the same prepended prompt,
+/// custom-prompt, and model-selection inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPromptBreakdown {
     pub segments: Vec<PromptSegment>,
@@ -81,8 +81,8 @@ pub enum FactoryChild {
 /// reads its condition from these inputs where its text lives.
 pub struct BuildSystemPromptOptions<'a> {
     pub settings: &'a SettingsManager,
-    /// The replacement prompt, the appended prompt, and the AGENTS.md
-    /// context files.
+    /// The prepended and replacement prompts, the appended prompt, and the
+    /// AGENTS.md context files.
     pub resources: &'a LoadedResources,
     /// The model-visible skills.
     pub skills: &'a [Skill],
@@ -124,7 +124,17 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
-    // The static prefix: the user's replacement prompt, or the layered files.
+    // The static prefix: the user's prepended prompt, then the replacement
+    // prompt or the layered files. The prepended prompt stays first even when
+    // a custom SYSTEM.md replaces the default layers.
+    let prepended = options.resources.prepend_system_prompt.join("\n\n");
+    if !prepended.is_empty() {
+        segments.push(PromptSegment::static_segment(
+            "prepended-prompt",
+            "--prepend-system-prompt",
+            prepended,
+        ));
+    }
     match options.resources.system_prompt.as_deref() {
         Some(custom) if !custom.is_empty() => {
             segments.push(PromptSegment::static_segment(
