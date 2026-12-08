@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `975d70dd7`（v0.10.7，2026-12-07；2026-12-08 merge 合入）
-版本：`0.10.7+custom.67`
-补丁数：**40**
+版本：`0.10.7+custom.68`
+补丁数：**41**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -48,3 +48,4 @@
 | 57 | feat | `get_opencode_go_state` 支持 `includeAllQuotas`，按上限 8 并发批量拉取各账号配额 | `5ea5d7f9d` |
 | 58 | feat | refine 增加项目级 harness store（refine 提示、slash 命令与 runtime/skills 同步调整） | `4e513b7e0` |
 | 59 | feat | daemon 暴露只读的 swarm board 快照（`get_swarm_board`，缺席时不建锁/目录） | `be79860b3` |
+| 60 | feat | 前置 system prompt：`PREPEND_SYSTEM.md` 发现与可重复的 `--prepend-system-prompt` | `a9e5bf70a` |
