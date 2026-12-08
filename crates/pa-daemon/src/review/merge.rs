@@ -13,9 +13,10 @@ use pa_types::ai::Usage;
 use super::schema::{
     active_decision, ReviewChangeAction, ReviewClosure, ReviewClosureKind, ReviewContinuation,
     ReviewContinuationKind, ReviewDecision, ReviewDecisionKind, ReviewDelivery,
-    ReviewDeliveryStatus, ReviewFinding, ReviewFindingCandidate, ReviewFindingStatus, ReviewRun,
-    ReviewRunChange, ReviewRunStatus, ReviewState, ReviewTrigger, REVIEW_CLOSED_FINDING_CAP,
-    REVIEW_DELIVERY_TTL_MS, REVIEW_RUN_CAP, REVIEW_STATE_MAX_BYTES,
+    ReviewDeliveryStatus, ReviewFailureKind, ReviewFinding, ReviewFindingCandidate,
+    ReviewFindingStatus, ReviewRun, ReviewRunChange, ReviewRunStatus, ReviewSettingsSnapshot,
+    ReviewState, ReviewTrigger, REVIEW_CLOSED_FINDING_CAP, REVIEW_DELIVERY_TTL_MS,
+    REVIEW_PROMPT_VERSION, REVIEW_RUN_CAP, REVIEW_STATE_MAX_BYTES,
 };
 use super::store::ReviewStoreError;
 
@@ -25,10 +26,14 @@ use super::store::ReviewStoreError;
 #[derive(Debug, Clone)]
 pub struct BeginReviewRun {
     pub trigger: ReviewTrigger,
+    /// Set only when this attempt retries an existing terminal attempt.
+    pub retry_of_run_id: Option<String>,
     pub generation: u64,
     pub source_seq: u64,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// The connection settings captured for this attempt.
+    pub settings: Option<ReviewSettingsSnapshot>,
     pub now_ms: i64,
 }
 
@@ -42,6 +47,9 @@ pub struct CompleteReviewRun {
     pub summary: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub failure_kind: Option<ReviewFailureKind>,
+    pub failure_code: Option<String>,
+    pub evidence_fingerprint: Option<String>,
     pub usage: Usage,
     pub error: Option<String>,
     pub missing_evidence: Vec<String>,
@@ -85,15 +93,60 @@ pub fn begin_run(
     if let Some(active) = state.active_run_id.as_deref() {
         return Err(ReviewStoreError::RunAlreadyActive(active.to_string()));
     }
-    let revision = touch(state, request.now_ms);
     let run_id = format!("r_{}", uuid::Uuid::new_v4());
+    let retry_of_run_id = request.retry_of_run_id;
+    if request.trigger == ReviewTrigger::Retry && retry_of_run_id.is_none() {
+        return Err(ReviewStoreError::InvalidRunStatus(
+            "a retry run must name the source attempt".to_string(),
+        ));
+    }
+    if request.trigger != ReviewTrigger::Retry && retry_of_run_id.is_some() {
+        return Err(ReviewStoreError::InvalidRunStatus(
+            "only a retry run may name a retry source".to_string(),
+        ));
+    }
+    let (chain_id, attempt_number) = match retry_of_run_id.as_deref() {
+        Some(source_id) => {
+            let Some(source) = state.runs.iter().find(|run| run.run_id == source_id) else {
+                return Err(ReviewStoreError::RunNotFound(source_id.to_string()));
+            };
+            if source.status != ReviewRunStatus::Failed {
+                return Err(ReviewStoreError::InvalidRunStatus(format!(
+                    "review run {source_id} is not a failed attempt and cannot be retried"
+                )));
+            }
+            if source.generation != request.generation || source.source_seq != request.source_seq {
+                return Err(ReviewStoreError::InvalidRunStatus(format!(
+                    "review run {source_id} belongs to an earlier session state and cannot be retried"
+                )));
+            }
+            if source.failure_kind.is_some_and(|kind| !kind.is_retryable()) {
+                return Err(ReviewStoreError::InvalidRunStatus(format!(
+                    "review run {source_id} has a failure that needs settings or a new review"
+                )));
+            }
+            let chain_id = source
+                .chain_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| source.run_id.clone());
+            (Some(chain_id), source.attempt_number.saturating_add(1))
+        }
+        None => (Some(run_id.clone()), 1),
+    };
+    let revision = touch(state, request.now_ms);
     state.generation = state.generation.max(request.generation);
     state.source_seq = state.source_seq.max(request.source_seq);
     state.active_run_id = Some(run_id.clone());
     state.runs.push(ReviewRun {
         run_id: run_id.clone(),
         trigger: request.trigger,
+        chain_id,
+        attempt_number,
+        retry_of_run_id,
         status: ReviewRunStatus::Running,
+        failure_kind: None,
+        failure_code: None,
         generation: request.generation,
         source_seq: request.source_seq,
         started_at: request.now_ms,
@@ -103,6 +156,9 @@ pub fn begin_run(
         summary: None,
         provider: request.provider,
         model: request.model,
+        settings: request.settings,
+        evidence_fingerprint: None,
+        prompt_version: Some(REVIEW_PROMPT_VERSION),
         usage: Usage::default(),
         error: None,
         missing_evidence: Vec::new(),
@@ -218,6 +274,15 @@ pub fn complete_run(
             run.model = completion.model;
         }
         run.usage = completion.usage;
+        run.failure_kind = completion
+            .failure_kind
+            .or_else(|| status_failure_kind(completion.status));
+        run.failure_code = completion
+            .failure_code
+            .or_else(|| status_failure_code(completion.status).map(str::to_string));
+        run.evidence_fingerprint = completion
+            .evidence_fingerprint
+            .filter(|fingerprint| !fingerprint.is_empty());
         run.error.clone_from(&completion.error);
         run.missing_evidence
             .clone_from(&completion.missing_evidence);
@@ -253,6 +318,32 @@ pub fn delete_run(state: &mut ReviewState, run_id: &str, now: i64) -> Result<(),
     if !run.status.is_deletable() {
         return Err(ReviewStoreError::InvalidRunStatus(format!(
             "review run {run_id} has a verdict and cannot be deleted"
+        )));
+    }
+    if state
+        .runs
+        .iter()
+        .any(|run| run.retry_of_run_id.as_deref() == Some(run_id))
+    {
+        return Err(ReviewStoreError::InvalidRunStatus(format!(
+            "review run {run_id} is the source of a later retry and cannot be deleted"
+        )));
+    }
+    if state.findings.iter().any(|finding| {
+        finding.delivery.raised_run_id.as_deref() == Some(run_id)
+            || finding
+                .continuation
+                .as_ref()
+                .and_then(|continuation| continuation.run_id.as_deref())
+                == Some(run_id)
+            || finding
+                .closure
+                .as_ref()
+                .and_then(|closure| closure.run_id.as_deref())
+                == Some(run_id)
+    }) {
+        return Err(ReviewStoreError::InvalidRunStatus(format!(
+            "review run {run_id} is still referenced by finding history and cannot be deleted"
         )));
     }
     state.runs.remove(index);
@@ -541,6 +632,8 @@ pub fn advance_generation(
     for run in &mut state.runs {
         if run.status.is_running() {
             run.status = ReviewRunStatus::Stale;
+            run.failure_kind = Some(ReviewFailureKind::Stale);
+            run.failure_code = Some("stale".to_string());
             run.finished_at = Some(now);
             run.error = Some("session generation advanced during review".to_string());
             run.applied_revision = None;
@@ -557,6 +650,8 @@ pub fn interrupt_running_runs(state: &mut ReviewState, now: i64) -> usize {
     for run in &mut state.runs {
         if run.status.is_running() {
             run.status = ReviewRunStatus::Interrupted;
+            run.failure_kind = Some(ReviewFailureKind::Interrupted);
+            run.failure_code = Some("interrupted".to_string());
             run.finished_at = Some(now);
             run.error = Some("daemon restart interrupted the review".to_string());
             run.applied_revision = None;
@@ -764,6 +859,8 @@ pub fn cancel_running_runs(state: &mut ReviewState, now: i64, reason: &str) -> u
     for run in &mut state.runs {
         if run.status.is_running() {
             run.status = ReviewRunStatus::Cancelled;
+            run.failure_kind = Some(ReviewFailureKind::Cancelled);
+            run.failure_code = Some("cancelled".to_string());
             run.finished_at = Some(now);
             run.error = Some(reason.to_string());
             run.applied_revision = None;
@@ -826,6 +923,7 @@ fn prune_runs(state: &mut ReviewState, cap: usize) {
         };
         state.runs.remove(index);
     }
+    clear_dangling_retry_links(state);
 }
 
 fn prune_terminal_runs(state: &mut ReviewState, keep: usize) {
@@ -851,6 +949,20 @@ fn prune_terminal_runs(state: &mut ReviewState, keep: usize) {
             break;
         }
         state.runs.remove(index);
+    }
+    clear_dangling_retry_links(state);
+}
+
+fn clear_dangling_retry_links(state: &mut ReviewState) {
+    let live: HashSet<String> = state.runs.iter().map(|run| run.run_id.clone()).collect();
+    for run in &mut state.runs {
+        if run
+            .retry_of_run_id
+            .as_deref()
+            .is_some_and(|source| !live.contains(source))
+        {
+            run.retry_of_run_id = None;
+        }
     }
 }
 
@@ -963,6 +1075,8 @@ fn mark_stale(state: &mut ReviewState, index: usize, now: i64, reason: &str) {
     touch(state, now);
     let run = &mut state.runs[index];
     run.status = ReviewRunStatus::Stale;
+    run.failure_kind = Some(ReviewFailureKind::Stale);
+    run.failure_code = Some("stale".to_string());
     run.finished_at = Some(now);
     run.error = Some(reason.to_string());
     run.applied_revision = None;
@@ -974,11 +1088,37 @@ fn finish_failed(state: &mut ReviewState, index: usize, now: i64, reason: String
     touch(state, now);
     let run = &mut state.runs[index];
     run.status = ReviewRunStatus::Failed;
+    run.failure_kind = Some(ReviewFailureKind::Protocol);
+    run.failure_code = Some("invalid_reply".to_string());
     run.finished_at = Some(now);
     run.error = Some(reason);
     run.applied_revision = None;
     run.changes.clear();
     state.active_run_id = None;
+}
+
+const fn status_failure_code(status: ReviewRunStatus) -> Option<&'static str> {
+    match status {
+        ReviewRunStatus::Failed => Some("internal"),
+        ReviewRunStatus::Unavailable => Some("model_unavailable"),
+        ReviewRunStatus::Stale => Some("stale"),
+        ReviewRunStatus::Cancelled => Some("cancelled"),
+        ReviewRunStatus::Interrupted => Some("interrupted"),
+        ReviewRunStatus::Pass | ReviewRunStatus::Findings | ReviewRunStatus::Inconclusive => None,
+        ReviewRunStatus::Running => None,
+    }
+}
+
+const fn status_failure_kind(status: ReviewRunStatus) -> Option<ReviewFailureKind> {
+    match status {
+        ReviewRunStatus::Failed => Some(ReviewFailureKind::Unknown),
+        ReviewRunStatus::Unavailable => Some(ReviewFailureKind::ModelUnavailable),
+        ReviewRunStatus::Stale => Some(ReviewFailureKind::Stale),
+        ReviewRunStatus::Cancelled => Some(ReviewFailureKind::Cancelled),
+        ReviewRunStatus::Interrupted => Some(ReviewFailureKind::Interrupted),
+        ReviewRunStatus::Pass | ReviewRunStatus::Findings | ReviewRunStatus::Inconclusive => None,
+        ReviewRunStatus::Running => None,
+    }
 }
 
 fn change(action: ReviewChangeAction, key: &str, summary: impl Into<String>) -> ReviewRunChange {

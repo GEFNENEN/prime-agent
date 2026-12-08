@@ -50,7 +50,7 @@ CAPABILITY BOUNDARY
 - Never request shell/exec, writes/edits, tests/builds, installs, network, subagents, MCP, credentials, or permissions. Such a request makes the review unavailable; no findings are applied and nothing is retried with wider permissions.
 
 OUTPUT PROTOCOL
-- Reply with exactly one JSON object, no prose and no markdown fences.
+- Reply with exactly one JSON object, no prose and no markdown fences. The "action" field is mandatory; a reply without it is rejected.
 - To inspect files first: {"action":"read","requests":[{"path":"relative/path","lineStart":1,"lineEnd":200}]}
 - To finish: {"action":"final","verdict":"pass"|"findings"|"inconclusive","summary":"one sentence","findings":[],"resolved":[],"withdrawn":[],"missingEvidence":[]}
 
@@ -132,12 +132,25 @@ fn trigger_name(trigger: ReviewTrigger) -> &'static str {
     match trigger {
         ReviewTrigger::PostTurn => "post_turn",
         ReviewTrigger::Manual => "manual",
+        ReviewTrigger::Retry => "retry",
     }
 }
 
 /// The notice appended when the read/input/time budget is exhausted.
 pub(crate) fn finalization_notice() -> &'static str {
     "The inspection budget is exhausted. Do not request more files. Return your final JSON result with the evidence you already have. If you cannot decide, return inconclusive with missingEvidence."
+}
+
+/// A bounded correction after a malformed reviewer reply. The daemon keeps
+/// the run alive and asks for the exact protocol instead of guessing.
+pub(crate) fn format_repair_notice(reason: &str) -> String {
+    format!(
+        "Your previous reply was rejected: {reason}\n\
+         Return exactly one JSON object. The \"action\" field is mandatory.\n\
+         To finish: {{\"action\":\"final\",\"verdict\":\"pass\"|\"findings\"|\"inconclusive\",...}}\n\
+         To inspect: {{\"action\":\"read\",\"requests\":[...]}}\n\
+         No prose, no markdown fences, no tool calls."
+    )
 }
 
 /// Render the open findings carried into this run as JSON lines.

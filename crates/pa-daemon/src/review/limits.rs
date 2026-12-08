@@ -28,6 +28,12 @@ pub const REVIEW_TOTAL_INPUT_CHAR_CAP: usize = 120_000;
 /// overrides it; there is no daemon-enforced range.
 pub const REVIEW_DEFAULT_OUTPUT_TOKENS: u64 = 8_192;
 
+/// Automatic format-repair attempts after a malformed reviewer reply.
+pub const REVIEW_DEFAULT_FORMAT_RETRIES: u64 = 1;
+
+/// The largest accepted automatic format-repair count.
+pub const REVIEW_MAX_FORMAT_RETRIES: u64 = 5;
+
 /// The default review wall-clock budget, in seconds.
 pub const REVIEW_DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 

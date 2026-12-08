@@ -19,14 +19,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::engine::ReviewRunReport;
 use super::lifecycle::{
-    FixInNewTurnOutcome, ManualReviewStatus, ReviewContinuationTurn, ReviewLifecycle,
-    ReviewLifecycleAction, ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent,
-    ReviewLifecycleState, ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
+    FixInNewTurnOutcome, ManualReviewStatus, RetryReviewStatus, ReviewContinuationTurn,
+    ReviewLifecycle, ReviewLifecycleAction, ReviewLifecycleConfig, ReviewLifecycleEffect,
+    ReviewLifecycleEvent, ReviewLifecycleState, ReviewObservation, ReviewStartRequest,
+    ReviewTurnKind, ReviewTurnWork,
 };
 use super::merge::ReviewDecisionInput;
 use super::schema::{
     now_ms, ReviewDecisionKind, ReviewFindingStatus, ReviewReadModel, ReviewRunStatus,
-    ReviewTrigger,
+    ReviewSettingsSnapshot, ReviewTrigger,
 };
 use super::settings::{
     read_connection_settings, read_session_settings, update_session_settings,
@@ -57,8 +58,11 @@ pub struct ReviewRunPlan {
     pub source_seq: u64,
     pub binding: ReviewBinding,
     pub model: Option<ReviewModelSetting>,
+    pub retry_of_run_id: Option<String>,
+    pub settings: ReviewSettingsSnapshot,
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
+    pub format_retries: u64,
     pub cancel: CancellationToken,
 }
 
@@ -323,6 +327,98 @@ impl ReviewRuntime {
         };
         self.publish(payloads);
         status
+    }
+
+    /// Service one Retry request for a failed attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when the source state cannot be read.
+    pub fn retry_run(
+        &self,
+        source_run_id: &str,
+        observation: &ReviewObservation,
+        current_fingerprint: &str,
+    ) -> Result<RetryReviewStatus, String> {
+        let (status, payloads) = {
+            let mut state = lock(&self.state);
+            let sync_effects = self.sync_settings(&mut state);
+            if state.unavailable.is_some() {
+                return Ok(RetryReviewStatus::Disabled);
+            }
+            let result = state
+                .lifecycle
+                .as_mut()
+                .map(|lifecycle| {
+                    lifecycle.retry_review(source_run_id, observation, current_fingerprint)
+                })
+                .transpose()
+                .map_err(|error| format!("review retry state cannot be read: {error}"))?;
+            let Some(result) = result else {
+                return Ok(RetryReviewStatus::Disabled);
+            };
+            refresh_fences(&mut state);
+            let lifecycle_state = state
+                .lifecycle
+                .as_ref()
+                .map_or(ReviewLifecycleState::Disabled, ReviewLifecycle::state);
+            let mut payloads: Vec<ReviewEffectPayload> = sync_effects
+                .iter()
+                .map(|effect| Self::payload_for(&state, effect))
+                .collect();
+            let mut actions = Vec::new();
+            if let Some(request) = result.request {
+                actions.push(ReviewLifecycleAction::StartReview(request));
+            }
+            if !actions.is_empty() || !result.events.is_empty() {
+                payloads.push(Self::state_payload(
+                    &state,
+                    lifecycle_state,
+                    actions,
+                    result.events,
+                    None,
+                ));
+            }
+            (result.status, payloads)
+        };
+        self.publish(payloads);
+        Ok(status)
+    }
+
+    /// Cancel the active engine attempt and one parked request. Cancellation
+    /// is idempotent; a late finished report is ignored by attempt fencing.
+    pub fn cancel_review(&self) -> bool {
+        let (cancelled, payloads) = {
+            let mut state = lock(&self.state);
+            let pending = state
+                .lifecycle
+                .as_mut()
+                .is_some_and(ReviewLifecycle::cancel_pending);
+            let active = state.active.take();
+            if let Some(active) = active.as_ref() {
+                active.cancel.cancel();
+            }
+            let mut payloads = Vec::new();
+            if pending {
+                refresh_fences(&mut state);
+                let lifecycle_state = state
+                    .lifecycle
+                    .as_ref()
+                    .map_or(ReviewLifecycleState::Disabled, ReviewLifecycle::state);
+                payloads.push(Self::state_payload(
+                    &state,
+                    lifecycle_state,
+                    Vec::new(),
+                    vec![ReviewLifecycleEvent::StateChanged {
+                        state: lifecycle_state,
+                    }],
+                    None,
+                ));
+            }
+            (pending || active.is_some(), payloads)
+        };
+        self.publish(payloads);
+        cancelled
     }
 
     /// Start one manual host continuation turn for the selected chains.
@@ -648,6 +744,27 @@ impl ReviewRuntime {
         }) {
             replaced.cancel.cancel();
         }
+        let settings = ReviewSettingsSnapshot {
+            provider: state
+                .connection
+                .model
+                .as_ref()
+                .map(|model| model.provider.clone()),
+            model: state
+                .connection
+                .model
+                .as_ref()
+                .map(|model| model.id.clone()),
+            reasoning: state
+                .connection
+                .model
+                .as_ref()
+                .and_then(|model| model.reasoning)
+                .map(|level| level.wire_name().to_string()),
+            timeout_seconds: state.connection.timeout_seconds,
+            max_output_tokens: state.connection.max_output_tokens,
+            format_retries: state.connection.format_retries,
+        };
         Ok(ReviewRunPlan {
             attempt: request.attempt,
             trigger: request.trigger,
@@ -655,8 +772,11 @@ impl ReviewRuntime {
             source_seq: request.source_seq,
             binding,
             model: state.connection.model.clone(),
+            retry_of_run_id: request.retry_of_run_id.clone(),
+            settings,
             timeout_seconds: state.connection.timeout_seconds,
             max_output_tokens: state.connection.max_output_tokens,
+            format_retries: state.connection.format_retries,
             cancel,
         })
     }
@@ -957,6 +1077,21 @@ pub fn manual_status_text(status: ManualReviewStatus) -> &'static str {
         ManualReviewStatus::AlreadyQueued => "already_queued",
         ManualReviewStatus::AlreadyRunning => "already_running",
         ManualReviewStatus::Disabled => "disabled",
+    }
+}
+
+/// The wire text of one Retry request.
+#[must_use]
+pub fn retry_status_text(status: RetryReviewStatus) -> &'static str {
+    match status {
+        RetryReviewStatus::Started => "started",
+        RetryReviewStatus::Queued => "queued",
+        RetryReviewStatus::AlreadyQueued => "already_queued",
+        RetryReviewStatus::AlreadyRunning => "already_running",
+        RetryReviewStatus::StateAdvanced => "state_advanced",
+        RetryReviewStatus::NotRetryable => "not_retryable",
+        RetryReviewStatus::Disabled => "disabled",
+        RetryReviewStatus::NotFound => "not_found",
     }
 }
 

@@ -22,9 +22,10 @@ use super::{
 use crate::protocol::DaemonResponse;
 use crate::review::{
     current_workspace_fingerprint, decision_kind, fix_status_text, manual_status_text,
-    run_status_text, ReviewEffectPayload, ReviewEnableOverride, ReviewEngine, ReviewEngineConfig,
-    ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection, ReviewModelSetting,
-    ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink, ReviewTurnKind, ReviewTurnWork,
+    retry_status_text, run_status_text, ReviewEffectPayload, ReviewEnableOverride, ReviewEngine,
+    ReviewEngineConfig, ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection,
+    ReviewModelSetting, ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink,
+    ReviewTurnKind, ReviewTurnWork,
 };
 
 /// The custom row kind of reviewer advice (agent-only, host-authored).
@@ -185,6 +186,59 @@ impl Worker {
             None,
             "review_run_now",
             Some(json!({ "status": manual_status_text(status) })),
+        )
+    }
+
+    /// `review_retry_run { runId }`: retry one failed attempt in its chain.
+    pub(crate) async fn handle_review_retry_run(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_retry_run") {
+            return response;
+        }
+        let run_id = payload
+            .get("runId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if run_id.is_empty() {
+            return response_failure(
+                None,
+                "review_retry_run",
+                "review_retry_run requires a runId",
+                None,
+            );
+        }
+        if let Some(reason) = self.review.unavailable_reason() {
+            return response_failure(None, "review_retry_run", &reason, None);
+        }
+        let observation = self.review_observation().await;
+        let cwd = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cwd
+            .clone();
+        let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
+        match self.review.retry_run(run_id, &observation, &fingerprint) {
+            Ok(status) => response_success(
+                None,
+                "review_retry_run",
+                Some(json!({ "status": retry_status_text(status) })),
+            ),
+            Err(error) => response_failure(None, "review_retry_run", &error, None),
+        }
+    }
+
+    /// `review_cancel`: stop the active attempt and clear one parked request.
+    pub(crate) fn handle_review_cancel(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_cancel") {
+            return response;
+        }
+        let cancelled = self.review.cancel_review();
+        response_success(
+            None,
+            "review_cancel",
+            Some(json!({
+                "status": if cancelled { "cancelled" } else { "idle" }
+            })),
         )
     }
 
@@ -551,8 +605,11 @@ fn spawn_review(
             artifact_dir: plan.binding.artifact_dir.clone(),
             session_id: plan.binding.session_id.clone(),
             model: selection,
+            retry_of_run_id: plan.retry_of_run_id.clone(),
+            settings: plan.settings.clone(),
             timeout_seconds: plan.timeout_seconds,
             max_output_tokens: plan.max_output_tokens,
+            format_retries: plan.format_retries,
             cancel: Some(plan.cancel.clone()),
         })
         .run(ReviewRunInput {

@@ -61,6 +61,8 @@ fn run_review(
             trigger: ReviewTrigger::Manual,
             generation: lifecycle.generation(),
             source_seq: lifecycle.source_seq(),
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now,
@@ -74,6 +76,9 @@ fn run_review(
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -379,6 +384,8 @@ fn reviewer_off_cancels_the_active_run() {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -407,6 +414,8 @@ fn an_engine_error_clears_the_active_slot() {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -433,6 +442,8 @@ fn a_normal_completion_clears_the_active_slot() {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -447,6 +458,9 @@ fn a_normal_completion_clears_the_active_slot() {
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -483,6 +497,8 @@ fn a_user_turn_stales_an_in_flight_review_without_wedging_it() {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -509,6 +525,9 @@ fn a_user_turn_stales_an_in_flight_review_without_wedging_it() {
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -547,6 +566,8 @@ fn a_late_error_from_a_replaced_attempt_is_ignored() {
             trigger: first.trigger,
             generation: first.generation,
             source_seq: first.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -566,6 +587,8 @@ fn a_late_error_from_a_replaced_attempt_is_ignored() {
             trigger: second.trigger,
             generation: second.generation,
             source_seq: second.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -595,6 +618,8 @@ fn a_late_report_from_a_replaced_attempt_keeps_the_current_slot() {
             trigger: first.trigger,
             generation: first.generation,
             source_seq: first.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -614,6 +639,8 @@ fn a_late_report_from_a_replaced_attempt_keeps_the_current_slot() {
             trigger: second.trigger,
             generation: second.generation,
             source_seq: second.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -628,6 +655,9 @@ fn a_late_report_from_a_replaced_attempt_keeps_the_current_slot() {
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -652,6 +682,48 @@ fn a_late_report_from_a_replaced_attempt_keeps_the_current_slot() {
     let state = lifecycle.store().load().expect("load");
     assert_eq!(state.active_run_id.as_deref(), Some(second_run_id.as_str()));
     assert_eq!(state.runs[1].status, ReviewRunStatus::Running);
+}
+
+fn run_failed_review(
+    lifecycle: &ReviewLifecycle,
+    kind: ReviewFailureKind,
+    fingerprint: &str,
+    now: i64,
+) -> String {
+    let run_id = lifecycle
+        .store()
+        .begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Manual,
+            generation: lifecycle.generation(),
+            source_seq: lifecycle.source_seq(),
+            retry_of_run_id: None,
+            settings: None,
+            provider: None,
+            model: None,
+            now_ms: now,
+        })
+        .expect("begin failed run");
+    lifecycle
+        .store()
+        .complete_run(CompleteReviewRun {
+            run_id: run_id.clone(),
+            status: ReviewRunStatus::Failed,
+            summary: None,
+            provider: None,
+            model: None,
+            failure_kind: Some(kind),
+            failure_code: Some("test_failure".to_string()),
+            evidence_fingerprint: Some(fingerprint.to_string()),
+            usage: Usage::default(),
+            error: Some("test failure".to_string()),
+            missing_evidence: Vec::new(),
+            findings: Vec::new(),
+            resolved_keys: Vec::new(),
+            withdrawn_keys: Vec::new(),
+            now_ms: now.saturating_add(1),
+        })
+        .expect("complete failed run");
+    run_id
 }
 
 #[test]
@@ -887,6 +959,8 @@ fn a_generation_change_cancels_the_active_run() {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -919,6 +993,8 @@ fn open_interrupts_a_run_left_running() {
             trigger: ReviewTrigger::PostTurn,
             generation: 0,
             source_seq: 0,
+            retry_of_run_id: None,
+            settings: None,
             provider: None,
             model: None,
             now_ms: now_ms(),
@@ -934,4 +1010,103 @@ fn open_interrupts_a_run_left_running() {
     .expect("open");
     let state = lifecycle.store().load().expect("load");
     assert_eq!(state.runs[0].status, ReviewRunStatus::Interrupted);
+}
+
+#[test]
+fn retry_starts_one_linked_attempt_and_is_idempotent_while_running() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    let source = run_failed_review(&lifecycle, ReviewFailureKind::Protocol, "fp-a", now_ms());
+
+    let result = lifecycle
+        .retry_review(&source, &observation(), "fp-a")
+        .expect("retry");
+    assert_eq!(result.status, RetryReviewStatus::Started);
+    let request = result.request.expect("request");
+    assert_eq!(request.trigger, ReviewTrigger::Retry);
+    assert_eq!(request.retry_of_run_id.as_deref(), Some(source.as_str()));
+    assert_eq!(lifecycle.state(), ReviewLifecycleState::Running);
+
+    let again = lifecycle
+        .retry_review(&source, &observation(), "fp-a")
+        .expect("retry again");
+    assert_eq!(again.status, RetryReviewStatus::AlreadyRunning);
+}
+
+#[test]
+fn retry_queues_behind_a_running_attempt() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    let source = run_failed_review(&lifecycle, ReviewFailureKind::Timeout, "fp-a", now_ms());
+    let manual = lifecycle.manual_review_now(&observation());
+    assert_eq!(manual.status, ManualReviewStatus::Started);
+
+    let result = lifecycle
+        .retry_review(&source, &observation(), "fp-a")
+        .expect("retry");
+    assert_eq!(result.status, RetryReviewStatus::Queued);
+    assert_eq!(lifecycle.state(), ReviewLifecycleState::PendingRetry);
+    let again = lifecycle
+        .retry_review(&source, &observation(), "fp-a")
+        .expect("retry again");
+    assert_eq!(again.status, RetryReviewStatus::AlreadyQueued);
+    assert!(lifecycle.cancel_pending());
+    assert_eq!(lifecycle.state(), ReviewLifecycleState::Running);
+}
+
+#[test]
+fn retry_rejects_moved_state_fingerprint_and_nonretryable_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    let source = run_failed_review(&lifecycle, ReviewFailureKind::Protocol, "fp-a", now_ms());
+    assert_eq!(
+        lifecycle
+            .retry_review(&source, &observation(), "fp-b")
+            .expect("retry")
+            .status,
+        RetryReviewStatus::StateAdvanced
+    );
+    let nonretryable = run_failed_review(
+        &lifecycle,
+        ReviewFailureKind::ModelUnavailable,
+        "fp-a",
+        now_ms(),
+    );
+    assert_eq!(
+        lifecycle
+            .retry_review(&nonretryable, &observation(), "fp-a")
+            .expect("retry")
+            .status,
+        RetryReviewStatus::NotRetryable
+    );
+    assert_eq!(
+        lifecycle
+            .retry_review("missing-run", &observation(), "fp-a")
+            .expect("retry")
+            .status,
+        RetryReviewStatus::NotFound
+    );
+    lifecycle
+        .advance_generation(lifecycle.generation().saturating_add(1))
+        .expect("advance generation");
+    assert_eq!(
+        lifecycle
+            .retry_review(&source, &observation(), "fp-a")
+            .expect("retry")
+            .status,
+        RetryReviewStatus::StateAdvanced
+    );
+}
+
+#[test]
+fn retry_is_disabled_with_the_reviewer() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, false, false);
+    assert_eq!(
+        lifecycle
+            .retry_review("missing-run", &observation(), "fp-a")
+            .expect("retry")
+            .status,
+        RetryReviewStatus::Disabled
+    );
 }

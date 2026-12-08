@@ -102,6 +102,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "harness_refinements",
     "review_get_state",
     "review_run_now",
+    "review_retry_run",
+    "review_cancel",
     "review_delete_run",
     "review_decide",
     "review_fix_in_new_turn",
@@ -363,6 +365,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "persistent_shells",
                 "session_content_search",
                 "factory_activity",
+                "native_review_chains",
                 "session_input_admission",
                 "prompt_admission_cancellation",
                 "owned_prompt_cancellation",
@@ -945,6 +948,12 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewRunNow {
             active_session_id, ..
         }
+        | DaemonCommand::ReviewRetryRun {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewCancel {
+            active_session_id, ..
+        }
         | DaemonCommand::ReviewDeleteRun {
             active_session_id, ..
         }
@@ -1085,6 +1094,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
         DaemonCommand::ReviewRunNow { .. } => "review_run_now",
+        DaemonCommand::ReviewRetryRun { .. } => "review_retry_run",
+        DaemonCommand::ReviewCancel { .. } => "review_cancel",
         DaemonCommand::ReviewDeleteRun { .. } => "review_delete_run",
         DaemonCommand::ReviewDecide { .. } => "review_decide",
         DaemonCommand::ReviewFixInNewTurn { .. } => "review_fix_in_new_turn",

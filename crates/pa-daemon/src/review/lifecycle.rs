@@ -51,6 +51,8 @@ pub enum ReviewLifecycleState {
     PendingPostTurn,
     /// A Review now request is waiting for the session to become quiescent.
     PendingManual,
+    /// A Retry request is waiting for the session to become quiescent.
+    PendingRetry,
     /// One review owns the active slot.
     Running,
 }
@@ -131,7 +133,7 @@ impl ReviewObservation {
 }
 
 /// One review the scheduler asks the caller to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewStartRequest {
     pub trigger: ReviewTrigger,
     pub generation: u64,
@@ -140,6 +142,8 @@ pub struct ReviewStartRequest {
     /// [`ReviewLifecycle::on_review_error`] so a late error from a replaced
     /// attempt cannot clear the run that replaced it.
     pub attempt: u64,
+    /// The terminal attempt this request retries, when it is a retry.
+    pub retry_of_run_id: Option<String>,
 }
 
 /// One host-authored, agent-only advice message for the next user turn.
@@ -284,6 +288,36 @@ pub struct ManualReviewResult {
     pub events: Vec<ReviewLifecycleEvent>,
 }
 
+/// The answer to one Retry request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryReviewStatus {
+    /// The retry was returned for immediate execution.
+    Started,
+    /// The retry is parked until the session is quiescent.
+    Queued,
+    /// Any request was already parked; nothing changed.
+    AlreadyQueued,
+    /// The source retry is already running.
+    AlreadyRunning,
+    /// The session state moved past the source attempt; start Review current
+    /// state as a new chain instead.
+    StateAdvanced,
+    /// The source is not a retryable failed attempt.
+    NotRetryable,
+    /// The reviewer is off for this session.
+    Disabled,
+    /// The source run does not exist.
+    NotFound,
+}
+
+/// The result of one Retry request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryReviewResult {
+    pub status: RetryReviewStatus,
+    pub request: Option<ReviewStartRequest>,
+    pub events: Vec<ReviewLifecycleEvent>,
+}
+
 /// The answer to one manual Fix in new turn request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixInNewTurnOutcome {
@@ -309,6 +343,7 @@ pub struct FixInNewTurnResult {
 enum PendingKind {
     PostTurn,
     Manual,
+    Retry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,7 +374,9 @@ pub struct ReviewLifecycle {
     generation: u64,
     source_seq: u64,
     pending: Option<PendingReview>,
+    pending_retry_source: Option<String>,
     active: Option<u64>,
+    active_retry_source: Option<String>,
     pending_auto: Option<AutoPlan>,
     next_attempt: u64,
 }
@@ -366,7 +403,9 @@ impl ReviewLifecycle {
             generation: state.generation,
             source_seq: state.source_seq,
             pending: None,
+            pending_retry_source: None,
             active: None,
+            active_retry_source: None,
             pending_auto: None,
             next_attempt: 0,
         };
@@ -421,6 +460,17 @@ impl ReviewLifecycle {
             return ReviewLifecycleState::Disabled;
         }
         if self.active.is_some() {
+            // A queued retry stays visible while another attempt is running:
+            // the panel needs to offer cancelling the parked retry, and the
+            // active attempt already reports itself through review state.
+            if matches!(
+                self.pending,
+                Some(PendingReview {
+                    kind: PendingKind::Retry,
+                })
+            ) {
+                return ReviewLifecycleState::PendingRetry;
+            }
             return ReviewLifecycleState::Running;
         }
         match self.pending {
@@ -430,6 +480,9 @@ impl ReviewLifecycle {
             Some(PendingReview {
                 kind: PendingKind::PostTurn,
             }) => ReviewLifecycleState::PendingPostTurn,
+            Some(PendingReview {
+                kind: PendingKind::Retry,
+            }) => ReviewLifecycleState::PendingRetry,
             None => ReviewLifecycleState::Idle,
         }
     }
@@ -483,6 +536,7 @@ impl ReviewLifecycle {
             self.source_seq = next;
             if advanced {
                 self.active = None;
+                self.active_retry_source = None;
                 if was_active {
                     effect
                         .actions
@@ -549,7 +603,7 @@ impl ReviewLifecycle {
                     kind: PendingKind::PostTurn,
                 });
             } else {
-                self.start_review(ReviewTrigger::PostTurn, &mut effect);
+                self.start_review(ReviewTrigger::PostTurn, None, &mut effect);
             }
         }
         if self
@@ -619,12 +673,13 @@ impl ReviewLifecycle {
             };
         }
         self.pending_auto = None;
+        self.pending_retry_source = None;
         self.pending = Some(PendingReview {
             kind: PendingKind::Manual,
         });
         let request = if observation.is_quiescent() {
             self.pending = None;
-            Some(self.start_review_request(ReviewTrigger::Manual, &mut effect))
+            Some(self.start_review_request(ReviewTrigger::Manual, None, &mut effect))
         } else {
             None
         };
@@ -643,6 +698,123 @@ impl ReviewLifecycle {
             request: Some(request),
             events: effect.events,
         }
+    }
+
+    /// Handle Retry for one failed attempt.
+    ///
+    /// The source must still belong to the current session generation and
+    /// source sequence, its failure kind must be retryable, and (when the
+    /// source recorded one) its workspace fingerprint must still match. A
+    /// queued retry is revalidated when it starts; an advanced state starts a
+    /// fresh manual chain instead of reusing the old one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] when the source state cannot be read.
+    pub fn retry_review(
+        &mut self,
+        source_run_id: &str,
+        observation: &ReviewObservation,
+        current_fingerprint: &str,
+    ) -> Result<RetryReviewResult, ReviewStoreError> {
+        let mut effect = self.effect();
+        if !self.enabled {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::Disabled,
+                request: None,
+                events: Vec::new(),
+            });
+        }
+        let state = self.store.load()?;
+        let Some(source) = state.runs.iter().find(|run| run.run_id == source_run_id) else {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::NotFound,
+                request: None,
+                events: Vec::new(),
+            });
+        };
+        if source.status != ReviewRunStatus::Failed
+            || source.failure_kind.is_some_and(|kind| !kind.is_retryable())
+        {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::NotRetryable,
+                request: None,
+                events: Vec::new(),
+            });
+        }
+        if source.generation != self.generation || source.source_seq != self.source_seq {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::StateAdvanced,
+                request: None,
+                events: Vec::new(),
+            });
+        }
+        if let Some(fingerprint) = source.evidence_fingerprint.as_deref() {
+            if current_fingerprint.is_empty() || fingerprint != current_fingerprint {
+                return Ok(RetryReviewResult {
+                    status: RetryReviewStatus::StateAdvanced,
+                    request: None,
+                    events: Vec::new(),
+                });
+            }
+        }
+        let active_source = state
+            .active_run_id
+            .as_deref()
+            .and_then(|run_id| state.runs.iter().find(|run| run.run_id == run_id))
+            .and_then(|run| run.retry_of_run_id.as_deref());
+        if self.active_retry_source.as_deref() == Some(source_run_id)
+            || active_source == Some(source_run_id)
+        {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::AlreadyRunning,
+                request: None,
+                events: Vec::new(),
+            });
+        }
+        if self.pending.is_some() {
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::AlreadyQueued,
+                request: None,
+                events: Vec::new(),
+            });
+        }
+        self.pending_auto = None;
+        self.pending = Some(PendingReview {
+            kind: PendingKind::Retry,
+        });
+        self.pending_retry_source = Some(source_run_id.to_string());
+        if self.active.is_none() && observation.is_quiescent() {
+            self.pending = None;
+            self.pending_retry_source = None;
+            let request = self.start_review_request(
+                ReviewTrigger::Retry,
+                Some(source_run_id.to_string()),
+                &mut effect,
+            );
+            return Ok(RetryReviewResult {
+                status: RetryReviewStatus::Started,
+                request: Some(request),
+                events: effect.events,
+            });
+        }
+        effect.events.push(ReviewLifecycleEvent::StateChanged {
+            state: self.state(),
+        });
+        Ok(RetryReviewResult {
+            status: RetryReviewStatus::Queued,
+            request: None,
+            events: effect.events,
+        })
+    }
+
+    /// Cancel one parked request and any armed auto-continue. The active engine
+    /// attempt is cancelled by the runtime separately.
+    pub fn cancel_pending(&mut self) -> bool {
+        let had_pending = self.pending.take().is_some();
+        let had_retry = self.pending_retry_source.take().is_some();
+        let had_auto = self.pending_auto.take().is_some();
+        had_pending || had_retry || had_auto
     }
 
     /// Accept one finished engine run, record its delivery/auto consequences,
@@ -693,6 +865,7 @@ impl ReviewLifecycle {
             return Ok(effect);
         }
         self.active = None;
+        self.active_retry_source = None;
         self.pending_auto = None;
         let pending = state
             .findings
@@ -771,6 +944,7 @@ impl ReviewLifecycle {
             effect.state = self.state();
             return Ok(effect);
         }
+        self.active_retry_source = None;
         if let Err(error) = self.store.interrupt_running_runs(now_ms()) {
             self.active = Some(active);
             return Err(error);
@@ -950,8 +1124,10 @@ impl ReviewLifecycle {
         let cancelled = self.store.cancel_pending_deliveries(now)?;
         self.enabled = false;
         self.pending = None;
+        self.pending_retry_source = None;
         self.pending_auto = None;
         self.active = None;
+        self.active_retry_source = None;
         if had_active {
             effect
                 .actions
@@ -1020,6 +1196,7 @@ impl ReviewLifecycle {
         self.generation = generation;
         if was_active {
             self.active = None;
+            self.active_retry_source = None;
             effect
                 .actions
                 .push(ReviewLifecycleAction::CancelActiveReview);
@@ -1161,11 +1338,16 @@ impl ReviewLifecycle {
     }
 
     /// Start a review only when the active slot is free and the reviewer is on.
-    fn start_review(&mut self, trigger: ReviewTrigger, effect: &mut ReviewLifecycleEffect) {
+    fn start_review(
+        &mut self,
+        trigger: ReviewTrigger,
+        retry_of_run_id: Option<String>,
+        effect: &mut ReviewLifecycleEffect,
+    ) {
         if self.active.is_some() || !self.enabled {
             return;
         }
-        self.start_review_request(trigger, effect);
+        self.start_review_request(trigger, retry_of_run_id, effect);
     }
 
     /// Start one review and return the request the caller must run. The caller
@@ -1173,9 +1355,11 @@ impl ReviewLifecycle {
     fn start_review_request(
         &mut self,
         trigger: ReviewTrigger,
+        retry_of_run_id: Option<String>,
         effect: &mut ReviewLifecycleEffect,
     ) -> ReviewStartRequest {
         self.pending = None;
+        self.pending_retry_source = None;
         self.pending_auto = None;
         let attempt = self.next_attempt;
         self.next_attempt = self.next_attempt.saturating_add(1);
@@ -1184,18 +1368,22 @@ impl ReviewLifecycle {
             generation: self.generation,
             source_seq: self.source_seq,
             attempt,
+            retry_of_run_id,
         };
         self.active = Some(attempt);
+        self.active_retry_source = request.retry_of_run_id.clone();
+        let generation = request.generation;
+        let source_seq = request.source_seq;
         effect
             .actions
-            .push(ReviewLifecycleAction::StartReview(request));
+            .push(ReviewLifecycleAction::StartReview(request.clone()));
         effect.events.push(ReviewLifecycleEvent::StateChanged {
             state: ReviewLifecycleState::Running,
         });
         effect.events.push(ReviewLifecycleEvent::RunScheduled {
             trigger,
-            generation: request.generation,
-            source_seq: request.source_seq,
+            generation,
+            source_seq,
         });
         request
     }
@@ -1207,11 +1395,32 @@ impl ReviewLifecycle {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        let retry_source = if pending.kind == PendingKind::Retry {
+            self.pending_retry_source.take()
+        } else {
+            None
+        };
+        let retry_source = retry_source.filter(|source| self.retry_source_current(source));
         let trigger = match pending.kind {
             PendingKind::Manual => ReviewTrigger::Manual,
             PendingKind::PostTurn => ReviewTrigger::PostTurn,
+            PendingKind::Retry if retry_source.is_some() => ReviewTrigger::Retry,
+            PendingKind::Retry => ReviewTrigger::Manual,
         };
-        self.start_review(trigger, effect);
+        self.start_review(trigger, retry_source, effect);
+    }
+
+    fn retry_source_current(&self, source_run_id: &str) -> bool {
+        let Ok(state) = self.store.load() else {
+            return false;
+        };
+        let Some(source) = state.runs.iter().find(|run| run.run_id == source_run_id) else {
+            return false;
+        };
+        source.status == ReviewRunStatus::Failed
+            && source.generation == self.generation
+            && source.source_seq == self.source_seq
+            && source.failure_kind.is_none_or(|kind| kind.is_retryable())
     }
 }
 

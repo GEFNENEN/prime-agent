@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use pa_types::ai::Usage;
 
 /// The only schema version this build reads and writes.
+///
+/// Attempt/chain metadata is additive and defaulted, so older files load as
+/// legacy one-attempt chains and newer files remain readable by older builds
+/// that ignore unknown fields. Bump this only for an incompatible shape change.
 pub const REVIEW_STATE_SCHEMA_VERSION: u32 = 1;
 
 /// The state file's directory name under the session artifact directory.
@@ -28,6 +32,10 @@ pub const REVIEW_STATE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// The run-history cap. Open findings and active decisions are not runs.
 pub const REVIEW_RUN_CAP: usize = 50;
+
+/// The prompt/protocol version recorded on every new attempt. Bump it when a
+/// prompt change can alter the meaning of a recorded run.
+pub const REVIEW_PROMPT_VERSION: u32 = 1;
 
 /// The closed-finding cap. Open findings are never pruned here.
 pub const REVIEW_CLOSED_FINDING_CAP: usize = 200;
@@ -344,6 +352,58 @@ impl ReviewRunStatus {
 pub enum ReviewTrigger {
     PostTurn,
     Manual,
+    Retry,
+}
+
+/// The typed cause of a failed or incomplete attempt. The client uses this
+/// value to choose the recovery action; the raw error remains diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFailureKind {
+    Protocol,
+    Timeout,
+    OutputLimit,
+    ModelUnavailable,
+    ProviderTransient,
+    Capability,
+    Evidence,
+    Stale,
+    Cancelled,
+    Interrupted,
+    Unknown,
+}
+
+impl ReviewFailureKind {
+    /// Whether a failed attempt may be retried as a new attempt in the same
+    /// chain. Model/authentication/configuration and capability failures need
+    /// a settings change; stale/cancelled/interrupted attempts start a new
+    /// chain with Review current state.
+    #[must_use]
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Protocol
+                | Self::Timeout
+                | Self::OutputLimit
+                | Self::ProviderTransient
+                | Self::Unknown
+        )
+    }
+}
+
+/// The effective connection settings captured when an attempt started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSettingsSnapshot {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    pub timeout_seconds: u64,
+    pub max_output_tokens: u64,
+    pub format_retries: u64,
 }
 
 /// One summary of what the run did to the findings ledger.
@@ -370,13 +430,34 @@ pub enum ReviewChangeAction {
     Ignored,
 }
 
+const fn default_attempt_number() -> u32 {
+    1
+}
+
 /// One audit row of a review run. Findings are not copied here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewRun {
     pub run_id: String,
     pub trigger: ReviewTrigger,
+    /// The intent this attempt belongs to. Legacy runs have no value and are
+    /// grouped by their own run id.
+    #[serde(default)]
+    pub chain_id: Option<String>,
+    /// One-based position inside the chain.
+    #[serde(default = "default_attempt_number")]
+    pub attempt_number: u32,
+    /// The terminal attempt this one retries, when this is a retry.
+    #[serde(default)]
+    pub retry_of_run_id: Option<String>,
     pub status: ReviewRunStatus,
+    /// Typed recovery cause for a failed or incomplete attempt.
+    #[serde(default)]
+    pub failure_kind: Option<ReviewFailureKind>,
+    /// Stable machine code for the specific failure. The client localizes it;
+    /// [`Self::error`] remains diagnostic only.
+    #[serde(default)]
+    pub failure_code: Option<String>,
     /// The session review generation this run started under.
     pub generation: u64,
     /// The transcript source sequence this run started under.
@@ -393,6 +474,15 @@ pub struct ReviewRun {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// The effective connection settings this attempt used.
+    #[serde(default)]
+    pub settings: Option<ReviewSettingsSnapshot>,
+    /// The workspace fingerprint captured for this attempt, when one exists.
+    #[serde(default)]
+    pub evidence_fingerprint: Option<String>,
+    /// The prompt/protocol version that produced this attempt.
+    #[serde(default)]
+    pub prompt_version: Option<u32>,
     #[serde(default)]
     pub usage: Usage,
     #[serde(default)]

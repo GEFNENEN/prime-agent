@@ -18,8 +18,8 @@ use pa_types::daemon::DaemonReviewModel;
 use serde::{Deserialize, Serialize};
 
 use super::limits::{
-    REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_MAX_TIMEOUT_SECONDS,
-    REVIEW_MIN_TIMEOUT_SECONDS,
+    REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS,
+    REVIEW_MAX_FORMAT_RETRIES, REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS,
 };
 use super::schema::{now_ms, REVIEWS_DIR_NAME};
 
@@ -31,6 +31,10 @@ pub const REVIEW_SETTINGS_FILE_NAME: &str = "review-settings.json";
 
 fn default_max_output_tokens() -> u64 {
     REVIEW_DEFAULT_OUTPUT_TOKENS
+}
+
+fn default_format_retries() -> u64 {
+    REVIEW_DEFAULT_FORMAT_RETRIES
 }
 
 /// The per-session override file inside the session's `reviews/` directory.
@@ -98,6 +102,9 @@ pub struct ConnectionReviewSettings {
     /// 0 disables the explicit output cap; other values are sent unchanged.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u64,
+    /// Automatic format-repair attempts after a malformed reply; 0 disables.
+    #[serde(default = "default_format_retries")]
+    pub format_retries: u64,
     pub default_enabled: bool,
     #[serde(default)]
     pub updated_at: i64,
@@ -110,6 +117,7 @@ impl Default for ConnectionReviewSettings {
             model: None,
             timeout_seconds: REVIEW_DEFAULT_TIMEOUT_SECONDS,
             max_output_tokens: REVIEW_DEFAULT_OUTPUT_TOKENS,
+            format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             default_enabled: false,
             updated_at: 0,
         }
@@ -126,6 +134,7 @@ impl ConnectionReviewSettings {
             model: self.model.as_ref().map(ReviewModelSetting::to_wire),
             timeout_seconds: self.timeout_seconds,
             max_output_tokens: self.max_output_tokens,
+            format_retries: self.format_retries,
             default_enabled: self.default_enabled,
             configured: self.model.is_some(),
             updated_at: self.updated_at,
@@ -140,6 +149,7 @@ pub struct ReviewSettingsView {
     pub model: Option<DaemonReviewModel>,
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
+    pub format_retries: u64,
     pub default_enabled: bool,
     pub configured: bool,
     pub updated_at: i64,
@@ -153,6 +163,7 @@ pub struct ReviewSettingsUpdate {
     pub model: Option<Option<ReviewModelSetting>>,
     pub timeout_seconds: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    pub format_retries: Option<u64>,
     pub default_enabled: Option<bool>,
 }
 
@@ -213,6 +224,7 @@ pub fn read_connection_settings(agent_dir: &Path) -> Result<ConnectionReviewSett
         ));
     }
     validate_timeout(settings.timeout_seconds)?;
+    validate_format_retries(settings.format_retries)?;
     if let Some(model) = &settings.model {
         validate_model(model)?;
     }
@@ -264,6 +276,9 @@ pub fn update_connection_settings(
     }
     if let Some(max_output_tokens) = update.max_output_tokens {
         settings.max_output_tokens = max_output_tokens;
+    }
+    if let Some(format_retries) = update.format_retries {
+        settings.format_retries = validate_format_retries(format_retries)?;
     }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;
@@ -366,6 +381,20 @@ pub fn validate_timeout(seconds: u64) -> Result<u64, String> {
         ));
     }
     Ok(seconds)
+}
+
+/// The allowed automatic format-repair range (0–5; 0 disables retries).
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the value is outside the range.
+pub fn validate_format_retries(retries: u64) -> Result<u64, String> {
+    if retries > REVIEW_MAX_FORMAT_RETRIES {
+        return Err(format!(
+            "review format retries must be between 0 and {REVIEW_MAX_FORMAT_RETRIES}"
+        ));
+    }
+    Ok(retries)
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {

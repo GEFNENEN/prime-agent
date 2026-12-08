@@ -39,6 +39,8 @@ fn begin(store: &ReviewStore, now: i64) -> String {
     store
         .begin_run(BeginReviewRun {
             trigger: ReviewTrigger::Manual,
+            retry_of_run_id: None,
+            settings: None,
             generation: 1,
             source_seq: 7,
             provider: Some("provider".to_string()),
@@ -62,6 +64,9 @@ fn complete(
             summary: Some("result".to_string()),
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -127,6 +132,8 @@ fn corrupt_state_fails_closed_without_being_overwritten() {
     assert!(matches!(store.load(), Err(ReviewStoreError::Corrupt(_))));
     let begin_result = store.begin_run(BeginReviewRun {
         trigger: ReviewTrigger::Manual,
+        retry_of_run_id: None,
+        settings: None,
         generation: 1,
         source_seq: 1,
         provider: None,
@@ -274,6 +281,9 @@ fn a_finding_touched_after_run_start_is_not_overwritten() {
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -417,6 +427,9 @@ fn a_new_occurrence_keeps_the_chain_and_its_continuation_budget() {
             summary: None,
             provider: None,
             model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
             usage: Usage::default(),
             error: None,
             missing_evidence: Vec::new(),
@@ -461,6 +474,9 @@ fn a_rejected_write_keeps_the_previous_whole_state() {
         summary: None,
         provider: None,
         model: None,
+        failure_kind: None,
+        failure_code: None,
+        evidence_fingerprint: None,
         usage: Usage::default(),
         error: None,
         missing_evidence: Vec::new(),
@@ -623,7 +639,12 @@ fn terminal_run(index: usize) -> ReviewRun {
     ReviewRun {
         run_id: format!("r_{index}"),
         trigger: ReviewTrigger::PostTurn,
+        chain_id: Some(format!("c_{index}")),
+        attempt_number: 1,
+        retry_of_run_id: None,
         status: ReviewRunStatus::Pass,
+        failure_kind: None,
+        failure_code: None,
         generation: 0,
         source_seq: 0,
         started_at: i64::try_from(index).expect("index"),
@@ -633,6 +654,9 @@ fn terminal_run(index: usize) -> ReviewRun {
         summary: None,
         provider: None,
         model: None,
+        settings: None,
+        evidence_fingerprint: None,
+        prompt_version: Some(REVIEW_PROMPT_VERSION),
         usage: Usage::default(),
         error: None,
         missing_evidence: Vec::new(),
@@ -665,4 +689,258 @@ fn closed_finding(index: usize) -> ReviewFinding {
         closure: None,
         reopened_at: None,
     }
+}
+
+#[test]
+fn a_retry_appends_to_the_source_chain_and_keeps_its_settings() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let first = begin(&store, 1_000);
+    complete(
+        &store,
+        first.clone(),
+        ReviewRunStatus::Failed,
+        Vec::new(),
+        2_000,
+    );
+    let settings = ReviewSettingsSnapshot {
+        provider: Some("provider".to_string()),
+        model: Some("model".to_string()),
+        reasoning: Some("high".to_string()),
+        timeout_seconds: 300,
+        max_output_tokens: 8_192,
+        format_retries: 2,
+    };
+    let second = store
+        .begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(first.clone()),
+            settings: Some(settings.clone()),
+            generation: 1,
+            source_seq: 7,
+            provider: Some("provider".to_string()),
+            model: Some("model".to_string()),
+            now_ms: 3_000,
+        })
+        .expect("begin retry");
+    let state = store.load().expect("load");
+    let retry = state
+        .runs
+        .iter()
+        .find(|run| run.run_id == second)
+        .expect("retry run");
+    assert_eq!(retry.chain_id.as_deref(), Some(first.as_str()));
+    assert_eq!(retry.attempt_number, 2);
+    assert_eq!(retry.retry_of_run_id.as_deref(), Some(first.as_str()));
+    assert_eq!(retry.settings.as_ref(), Some(&settings));
+    assert_eq!(retry.prompt_version, Some(REVIEW_PROMPT_VERSION));
+}
+
+#[test]
+fn only_a_failed_attempt_can_be_retried() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let run_id = begin(&store, 1_000);
+    complete(
+        &store,
+        run_id.clone(),
+        ReviewRunStatus::Pass,
+        Vec::new(),
+        2_000,
+    );
+    assert!(matches!(
+        store.begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(run_id),
+            settings: None,
+            generation: 1,
+            source_seq: 7,
+            provider: None,
+            model: None,
+            now_ms: 3_000,
+        }),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+}
+
+#[test]
+fn retry_sources_are_protected_from_deletion_until_the_retry_is_removed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let first = begin(&store, 1_000);
+    complete(
+        &store,
+        first.clone(),
+        ReviewRunStatus::Failed,
+        Vec::new(),
+        2_000,
+    );
+    let second = store
+        .begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(first.clone()),
+            settings: None,
+            generation: 1,
+            source_seq: 7,
+            provider: None,
+            model: None,
+            now_ms: 3_000,
+        })
+        .expect("begin retry");
+    assert!(matches!(
+        store.delete_run(&first, 3_500),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+    complete(
+        &store,
+        second.clone(),
+        ReviewRunStatus::Failed,
+        Vec::new(),
+        4_000,
+    );
+    store.delete_run(&second, 4_500).expect("delete retry");
+    store.delete_run(&first, 5_000).expect("delete source");
+}
+
+#[test]
+fn terminal_statuses_fill_a_missing_failure_kind() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let run_id = begin(&store, 1_000);
+    complete(
+        &store,
+        run_id,
+        ReviewRunStatus::Unavailable,
+        Vec::new(),
+        2_000,
+    );
+    let state = store.load().expect("load");
+    assert_eq!(
+        state.runs[0].failure_kind,
+        Some(ReviewFailureKind::ModelUnavailable)
+    );
+    assert_eq!(
+        state.runs[0].failure_code.as_deref(),
+        Some("model_unavailable")
+    );
+}
+
+#[test]
+fn a_generation_advance_marks_the_running_attempt_stale() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    begin(&store, 1_000);
+    store.advance_generation(2, 8, 2_000).expect("advance");
+    let state = store.load().expect("load");
+    assert_eq!(state.runs[0].status, ReviewRunStatus::Stale);
+    assert_eq!(state.runs[0].failure_kind, Some(ReviewFailureKind::Stale));
+    assert_eq!(state.runs[0].failure_code.as_deref(), Some("stale"));
+}
+
+#[test]
+fn a_legacy_run_without_attempt_fields_loads_as_the_first_attempt() {
+    let run: ReviewRun = serde_json::from_value(serde_json::json!({
+        "runId": "r_legacy",
+        "trigger": "manual",
+        "status": "failed",
+        "generation": 1,
+        "sourceSeq": 7,
+        "startedAt": 1_000,
+        "startedRevision": 1
+    }))
+    .expect("legacy run");
+    assert_eq!(run.attempt_number, 1);
+    assert!(run.chain_id.is_none());
+    assert!(run.retry_of_run_id.is_none());
+    assert!(run.failure_kind.is_none());
+    assert!(run.failure_code.is_none());
+    assert!(run.settings.is_none());
+    assert!(run.evidence_fingerprint.is_none());
+    assert!(run.prompt_version.is_none());
+}
+
+#[test]
+fn retry_begin_rejects_moved_state_and_nonretryable_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let source = begin(&store, 1_000);
+    store
+        .complete_run(CompleteReviewRun {
+            run_id: source.clone(),
+            status: ReviewRunStatus::Failed,
+            summary: None,
+            provider: None,
+            model: None,
+            failure_kind: Some(ReviewFailureKind::ModelUnavailable),
+            failure_code: Some("model_unavailable".to_string()),
+            evidence_fingerprint: Some("fp-a".to_string()),
+            usage: Usage::default(),
+            error: None,
+            missing_evidence: Vec::new(),
+            findings: Vec::new(),
+            resolved_keys: Vec::new(),
+            withdrawn_keys: Vec::new(),
+            now_ms: 2_000,
+        })
+        .expect("complete failure");
+    assert!(matches!(
+        store.begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(source.clone()),
+            settings: None,
+            generation: 1,
+            source_seq: 7,
+            provider: None,
+            model: None,
+            now_ms: 3_000,
+        }),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+
+    let retryable = begin(&store, 3_100);
+    store
+        .complete_run(CompleteReviewRun {
+            run_id: retryable.clone(),
+            status: ReviewRunStatus::Failed,
+            summary: None,
+            provider: None,
+            model: None,
+            failure_kind: Some(ReviewFailureKind::Timeout),
+            failure_code: Some("review_timeout".to_string()),
+            evidence_fingerprint: Some("fp-b".to_string()),
+            usage: Usage::default(),
+            error: None,
+            missing_evidence: Vec::new(),
+            findings: Vec::new(),
+            resolved_keys: Vec::new(),
+            withdrawn_keys: Vec::new(),
+            now_ms: 3_200,
+        })
+        .expect("complete retryable failure");
+    assert!(matches!(
+        store.begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(retryable.clone()),
+            settings: None,
+            generation: 2,
+            source_seq: 7,
+            provider: None,
+            model: None,
+            now_ms: 3_300,
+        }),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+    assert!(matches!(
+        store.begin_run(BeginReviewRun {
+            trigger: ReviewTrigger::Retry,
+            retry_of_run_id: Some(retryable),
+            settings: None,
+            generation: 1,
+            source_seq: 8,
+            provider: None,
+            model: None,
+            now_ms: 3_400,
+        }),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
 }

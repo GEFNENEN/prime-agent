@@ -31,16 +31,19 @@ use super::evidence::{
 };
 use super::limits::{
     REVIEW_FILE_READ_CHAR_CAP, REVIEW_FINAL_RESERVE_SECONDS, REVIEW_MAX_FILE_READS,
-    REVIEW_MAX_MISSING_EVIDENCE, REVIEW_MAX_MISSING_EVIDENCE_CHARS, REVIEW_MAX_TIMEOUT_SECONDS,
-    REVIEW_MIN_TIMEOUT_SECONDS, REVIEW_TOTAL_INPUT_CHAR_CAP,
+    REVIEW_MAX_FORMAT_RETRIES, REVIEW_MAX_MISSING_EVIDENCE, REVIEW_MAX_MISSING_EVIDENCE_CHARS,
+    REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS, REVIEW_TOTAL_INPUT_CHAR_CAP,
 };
 use super::prompt::{
-    build_initial_user_prompt, final_candidates, finalization_notice, parse_review_reply,
-    render_diff, render_open_findings, render_read_results, render_status, render_timeline,
-    FinalReply, PromptEvidence, ReadResultView, ReplyRejection, ReviewReply, ReviewVerdict,
-    REVIEW_SYSTEM_PROMPT,
+    build_initial_user_prompt, final_candidates, finalization_notice, format_repair_notice,
+    parse_review_reply, render_diff, render_open_findings, render_read_results, render_status,
+    render_timeline, FinalReply, PromptEvidence, ReadResultView, ReplyRejection, ReviewReply,
+    ReviewVerdict, REVIEW_SYSTEM_PROMPT,
 };
-use super::schema::{now_ms, ReviewFinding, ReviewRunStatus, ReviewTrigger};
+use super::schema::{
+    now_ms, ReviewFailureKind, ReviewFinding, ReviewRunStatus, ReviewSettingsSnapshot,
+    ReviewTrigger,
+};
 use super::store::{ReviewStore, ReviewStoreError};
 use super::{BeginReviewRun, CompleteReviewRun, ReviewRunOutcome};
 
@@ -60,8 +63,11 @@ pub struct ReviewEngineConfig {
     pub artifact_dir: PathBuf,
     pub session_id: String,
     pub model: ReviewModelSelection,
+    pub retry_of_run_id: Option<String>,
+    pub settings: ReviewSettingsSnapshot,
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
+    pub format_retries: u64,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -136,10 +142,12 @@ impl ReviewEngine {
         let started_at = now_ms();
         let begin = BeginReviewRun {
             trigger: input.trigger,
+            retry_of_run_id: self.config.retry_of_run_id.clone(),
             generation: input.generation,
             source_seq: input.source_seq,
             provider: Some(self.config.model.provider.clone()),
             model: Some(self.config.model.model.clone()),
+            settings: Some(self.config.settings.clone()),
             now_ms: started_at,
         };
         let run_id = {
@@ -246,6 +254,8 @@ impl ReviewEngine {
         let mut usage = Usage::default();
         let mut read_count = 0usize;
         let mut finalizing = false;
+        let mut format_repairs_left = self.config.format_retries.min(REVIEW_MAX_FORMAT_RETRIES);
+        let mut format_repairs_used = 0u64;
         let reserve = Duration::from_secs(REVIEW_FINAL_RESERVE_SECONDS);
         loop {
             if is_cancelled(self.config.cancel.as_ref()) {
@@ -412,6 +422,8 @@ impl ReviewEngine {
                             );
                             return ExecutionOutcome {
                                 status: ReviewRunStatus::Inconclusive,
+                                failure_kind: None,
+                                failure_code: None,
                                 summary: Some(
                                     "reviewer requested more evidence after the inspection budget was exhausted"
                                         .to_string(),
@@ -497,9 +509,32 @@ impl ReviewEngine {
                     );
                 }
                 Err(ReplyRejection::Failed(reason)) => {
+                    if format_repairs_left > 0 {
+                        format_repairs_left -= 1;
+                        format_repairs_used += 1;
+                        let notice = format_repair_notice(&reason);
+                        input_chars = input_chars
+                            .saturating_add(reply_chars)
+                            .saturating_add(notice.chars().count());
+                        messages.push(Message::Assistant(reply));
+                        messages.push(Message::User(UserMessage {
+                            content: UserContent::Text(notice),
+                            timestamp: 0,
+                            rest: serde_json::Map::default(),
+                        }));
+                        continue;
+                    }
+                    let suffix = if format_repairs_used > 0 {
+                        format!(
+                            " (after {format_repairs_used} format repair attempt{})",
+                            if format_repairs_used == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    };
                     return ExecutionOutcome::failure(
                         ReviewRunStatus::Failed,
-                        reason,
+                        format!("{reason}{suffix}"),
                         usage,
                         missing,
                         fingerprint,
@@ -528,6 +563,10 @@ impl ReviewEngine {
             summary: outcome.summary,
             provider: Some(provider),
             model: Some(model),
+            failure_kind: outcome.failure_kind,
+            failure_code: outcome.failure_code,
+            evidence_fingerprint: (!evidence_fingerprint.is_empty())
+                .then(|| evidence_fingerprint.clone()),
             usage,
             error: outcome.error,
             missing_evidence: outcome.missing_evidence,
@@ -573,6 +612,8 @@ impl ReviewEngine {
 /// One run's terminal result before the store merge applies it.
 struct ExecutionOutcome {
     status: ReviewRunStatus,
+    failure_kind: Option<ReviewFailureKind>,
+    failure_code: Option<String>,
     summary: Option<String>,
     findings: Vec<super::ReviewFindingCandidate>,
     resolved_keys: Vec<String>,
@@ -591,8 +632,11 @@ impl ExecutionOutcome {
         missing_evidence: Vec<String>,
         evidence_fingerprint: String,
     ) -> Self {
+        let (failure_kind, failure_code) = classify_failure(status, &error);
         Self {
             status,
+            failure_kind: Some(failure_kind),
+            failure_code: Some(failure_code.to_string()),
             summary: None,
             findings: Vec::new(),
             resolved_keys: Vec::new(),
@@ -648,6 +692,8 @@ fn final_outcome(
     };
     ExecutionOutcome {
         status,
+        failure_kind: None,
+        failure_code: None,
         summary: (!reply.summary.is_empty()).then_some(reply.summary),
         findings: candidates,
         resolved_keys,
@@ -987,6 +1033,60 @@ fn tool_call_attempt(reply: &AssistantMessage) -> Option<String> {
             ))
         }
     })
+}
+
+fn classify_failure(status: ReviewRunStatus, error: &str) -> (ReviewFailureKind, &'static str) {
+    let lower = error.to_ascii_lowercase();
+    match status {
+        ReviewRunStatus::Failed => {
+            if lower.contains("timed out") {
+                (ReviewFailureKind::Timeout, "review_timeout")
+            } else if lower.contains("output token limit") {
+                (ReviewFailureKind::OutputLimit, "output_limit")
+            } else if lower.contains("tool call") {
+                (ReviewFailureKind::Capability, "forbidden_capability")
+            } else if lower.contains("no text")
+                || lower.contains("reviewer")
+                || lower.contains("json")
+                || lower.contains("reply")
+                || lower.contains("finding")
+                || lower.contains("path")
+            {
+                (ReviewFailureKind::Protocol, "invalid_reply")
+            } else if lower.contains("state")
+                || lower.contains("docs")
+                || lower.contains("evidence")
+                || lower.contains("read")
+            {
+                (ReviewFailureKind::Evidence, "evidence_unavailable")
+            } else if lower.contains("auth")
+                || lower.contains("permission")
+                || lower.contains("credential")
+                || lower.contains("api key")
+            {
+                (ReviewFailureKind::ModelUnavailable, "model_unavailable")
+            } else {
+                (ReviewFailureKind::ProviderTransient, "provider_error")
+            }
+        }
+        ReviewRunStatus::Unavailable => {
+            if lower.contains("tool")
+                || lower.contains("unsupported")
+                || lower.contains("capability")
+            {
+                (ReviewFailureKind::Capability, "forbidden_capability")
+            } else {
+                (ReviewFailureKind::ModelUnavailable, "model_unavailable")
+            }
+        }
+        ReviewRunStatus::Stale => (ReviewFailureKind::Stale, "stale"),
+        ReviewRunStatus::Cancelled => (ReviewFailureKind::Cancelled, "cancelled"),
+        ReviewRunStatus::Interrupted => (ReviewFailureKind::Interrupted, "interrupted"),
+        ReviewRunStatus::Pass
+        | ReviewRunStatus::Findings
+        | ReviewRunStatus::Inconclusive
+        | ReviewRunStatus::Running => (ReviewFailureKind::Unknown, "internal"),
+    }
 }
 
 fn provider_failure(reply: &AssistantMessage) -> (ReviewRunStatus, String) {

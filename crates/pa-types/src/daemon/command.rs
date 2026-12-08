@@ -1015,6 +1015,27 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Retry one failed review attempt as a new linked attempt in the same
+    /// chain. The daemon revalidates the source generation, source sequence,
+    /// workspace fingerprint, and failure kind; an advanced state returns
+    /// `state_advanced` so the client offers Review current state.
+    ReviewRetryRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        run_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Cancel the active review attempt and any parked review request.
+    /// Idempotent; late engine reports are fenced by their attempt.
+    ReviewCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Delete one failed or incomplete terminal review run from the session's
     /// audit history. Verdict and active runs are refused.
     ReviewDeleteRun {
@@ -1048,8 +1069,8 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     /// The connection-level reviewer settings (#52): model, timeout, output
-    /// budget, and the per-session default. Connection-scoped, so it carries
-    /// no session selector.
+    /// budget, format retries, and the per-session default. Connection-scoped,
+    /// so it carries no session selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1074,6 +1095,8 @@ pub enum DaemonCommand {
         timeout_seconds: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format_retries: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
         #[serde(flatten)]

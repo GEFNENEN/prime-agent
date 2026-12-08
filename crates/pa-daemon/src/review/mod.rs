@@ -37,10 +37,10 @@ pub use engine::{
 pub use evidence::current_workspace_fingerprint;
 pub use lifecycle::{
     FixInNewTurnOutcome, FixInNewTurnResult, ManualReviewResult, ManualReviewStatus,
-    ReviewCancellationReason, ReviewContinuationTurn, ReviewDeliveryBatch, ReviewLifecycle,
-    ReviewLifecycleAction, ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent,
-    ReviewLifecycleState, ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
-    REVIEW_SUBSTANTIVE_ANSWER_CHARS,
+    RetryReviewResult, RetryReviewStatus, ReviewCancellationReason, ReviewContinuationTurn,
+    ReviewDeliveryBatch, ReviewLifecycle, ReviewLifecycleAction, ReviewLifecycleConfig,
+    ReviewLifecycleEffect, ReviewLifecycleEvent, ReviewLifecycleState, ReviewObservation,
+    ReviewStartRequest, ReviewTurnKind, ReviewTurnWork, REVIEW_SUBSTANTIVE_ANSWER_CHARS,
 };
 pub use limits::{
     REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_DIFF_CHAR_CAP,
@@ -56,18 +56,19 @@ pub use merge::{
 };
 pub use prompt::REVIEW_SYSTEM_PROMPT;
 pub use runtime::{
-    decision_kind, fix_status_text, manual_status_text, run_status_text, ReviewBinding,
-    ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime, ReviewSink,
-    ReviewStateSnapshot,
+    decision_kind, fix_status_text, manual_status_text, retry_status_text, run_status_text,
+    ReviewBinding, ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime,
+    ReviewSink, ReviewStateSnapshot,
 };
 pub use schema::{
     active_decision, now_ms, ReviewChangeAction, ReviewClosure, ReviewClosureKind,
     ReviewContinuation, ReviewContinuationKind, ReviewDecision, ReviewDecisionKind, ReviewDelivery,
-    ReviewDeliveryStatus, ReviewEvidence, ReviewEvidenceKind, ReviewFinding,
+    ReviewDeliveryStatus, ReviewEvidence, ReviewEvidenceKind, ReviewFailureKind, ReviewFinding,
     ReviewFindingCandidate, ReviewFindingStatus, ReviewFindingView, ReviewReadModel, ReviewRun,
-    ReviewRunChange, ReviewRunStatus, ReviewSeverity, ReviewState, ReviewTrigger, REVIEWS_DIR_NAME,
-    REVIEW_CLOSED_FINDING_CAP, REVIEW_DELIVERY_TTL_MS, REVIEW_RUN_CAP, REVIEW_STATE_FILE_NAME,
-    REVIEW_STATE_MAX_BYTES, REVIEW_STATE_SCHEMA_VERSION,
+    ReviewRunChange, ReviewRunStatus, ReviewSettingsSnapshot, ReviewSeverity, ReviewState,
+    ReviewTrigger, REVIEWS_DIR_NAME, REVIEW_CLOSED_FINDING_CAP, REVIEW_DELIVERY_TTL_MS,
+    REVIEW_PROMPT_VERSION, REVIEW_RUN_CAP, REVIEW_STATE_FILE_NAME, REVIEW_STATE_MAX_BYTES,
+    REVIEW_STATE_SCHEMA_VERSION,
 };
 pub use settings::{
     connection_settings_path, model_from_wire, read_connection_settings, read_session_settings,
