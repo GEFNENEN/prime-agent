@@ -321,6 +321,16 @@ impl ReviewRunStatus {
         !self.is_running()
     }
 
+    /// Whether the user may delete this terminal audit row. Verdict runs stay
+    /// in history; only failed or incomplete attempts are removable.
+    #[must_use]
+    pub fn is_deletable(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::Unavailable | Self::Stale | Self::Cancelled | Self::Interrupted
+        )
+    }
+
     /// Whether the run may apply findings (only supported verdicts).
     #[must_use]
     pub fn applies_findings(self) -> bool {

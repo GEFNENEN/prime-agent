@@ -233,6 +233,33 @@ pub fn complete_run(
     })
 }
 
+/// Delete one failed or incomplete terminal run without touching findings,
+/// decisions, or the run's audit links on older findings.
+///
+/// # Errors
+///
+/// Returns [`ReviewStoreError::RunNotFound`] for an unknown run and
+/// [`ReviewStoreError::InvalidRunStatus`] for a running or verdict run.
+pub fn delete_run(state: &mut ReviewState, run_id: &str, now: i64) -> Result<(), ReviewStoreError> {
+    let Some(index) = find_run_index(state, run_id) else {
+        return Err(ReviewStoreError::RunNotFound(run_id.to_string()));
+    };
+    let run = &state.runs[index];
+    if run.status.is_running() || state.active_run_id.as_deref() == Some(run_id) {
+        return Err(ReviewStoreError::InvalidRunStatus(format!(
+            "review run {run_id} is still running"
+        )));
+    }
+    if !run.status.is_deletable() {
+        return Err(ReviewStoreError::InvalidRunStatus(format!(
+            "review run {run_id} has a verdict and cannot be deleted"
+        )));
+    }
+    state.runs.remove(index);
+    touch(state, now);
+    Ok(())
+}
+
 fn validate_completion(completion: &CompleteReviewRun) -> Result<(), String> {
     if completion.status == ReviewRunStatus::Pass
         && (!completion.findings.is_empty()

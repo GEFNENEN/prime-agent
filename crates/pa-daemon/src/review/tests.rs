@@ -499,6 +499,67 @@ fn interrupted_runs_apply_nothing() {
 }
 
 #[test]
+fn failed_runs_can_be_deleted_without_touching_findings() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let findings_run = begin(&store, 1_000);
+    complete(
+        &store,
+        findings_run,
+        ReviewRunStatus::Findings,
+        vec![candidate("a", "fp-a", ReviewSeverity::Blocker)],
+        2_000,
+    );
+    let failed_run = begin(&store, 3_000);
+    complete(
+        &store,
+        failed_run.clone(),
+        ReviewRunStatus::Failed,
+        Vec::new(),
+        4_000,
+    );
+    let before = store.load().expect("load before");
+    store
+        .delete_run(&failed_run, 5_000)
+        .expect("delete failed run");
+    let after = store.load().expect("load after");
+    assert_eq!(after.runs.len(), 1);
+    assert_eq!(after.runs[0].status, ReviewRunStatus::Findings);
+    assert_eq!(after.findings.len(), 1);
+    assert!(after.revision > before.revision);
+    assert!(matches!(
+        store.delete_run("r_missing", 6_000),
+        Err(ReviewStoreError::RunNotFound(_))
+    ));
+}
+
+#[test]
+fn running_and_verdict_runs_cannot_be_deleted() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let run_id = begin(&store, 1_000);
+    assert!(matches!(
+        store.delete_run(&run_id, 2_000),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+    complete(
+        &store,
+        run_id.clone(),
+        ReviewRunStatus::Pass,
+        Vec::new(),
+        3_000,
+    );
+    assert!(matches!(
+        store.delete_run(&run_id, 4_000),
+        Err(ReviewStoreError::InvalidRunStatus(_))
+    ));
+    assert_eq!(
+        store.load().expect("load").runs[0].status,
+        ReviewRunStatus::Pass
+    );
+}
+
+#[test]
 fn run_and_closed_finding_caps_are_enforced() {
     let mut state = ReviewState::empty("sess-1");
     state.revision = 1;

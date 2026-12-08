@@ -57,6 +57,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "harness_refinements"
         | "review_get_state"
         | "review_run_now"
+        | "review_delete_run"
         | "review_decide"
         | "review_fix_in_new_turn"
         | "review_update_session"
@@ -214,6 +215,7 @@ mod tests {
             "switch_opencode_go_account",
             "review_get_state",
             "review_run_now",
+            "review_delete_run",
             "review_decide",
             "review_fix_in_new_turn",
             "review_update_session",
@@ -274,6 +276,7 @@ mod tests {
             "prepare_update_restart",
             "commit_update_restart",
             "review_run_now",
+            "review_delete_run",
             "review_decide",
             "review_fix_in_new_turn",
             "review_update_settings",

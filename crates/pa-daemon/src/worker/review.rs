@@ -253,6 +253,31 @@ impl Worker {
         }
     }
 
+    /// `review_delete_run { runId }`: remove one failed/incomplete run row.
+    pub(crate) fn handle_review_delete_run(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_delete_run") {
+            return response;
+        }
+        let run_id = payload
+            .get("runId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if run_id.is_empty() {
+            return response_failure(
+                None,
+                "review_delete_run",
+                "review_delete_run requires a runId",
+                None,
+            );
+        }
+        match self.review.delete_run(run_id) {
+            Ok(state) => {
+                response_success(None, "review_delete_run", Some(json!({ "state": state })))
+            }
+            Err(error) => response_failure(None, "review_delete_run", &error, None),
+        }
+    }
+
     /// `review_decide { findingId, kind, note? }`.
     pub(crate) fn handle_review_decide(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_decide") {

@@ -251,6 +251,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "review_run_now", "activeSessionId": "sess"}"#,
     ),
     (
+        "review_delete_run",
+        r#"{"type": "review_delete_run", "activeSessionId": "sess", "runId": "r1"}"#,
+    ),
+    (
         "review_decide",
         r#"{"type": "review_decide", "activeSessionId": "sess", "findingId": "f1", "kind": "not_issue"}"#,
     ),

@@ -200,6 +200,15 @@ impl ReviewStore {
         self.update(|state| merge::complete_run(state, completion))
     }
 
+    /// Delete one failed or incomplete terminal run through the locked store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReviewStoreError`] from the locked update.
+    pub fn delete_run(&self, run_id: &str, now: i64) -> Result<(), ReviewStoreError> {
+        self.update(|state| merge::delete_run(state, run_id, now))
+    }
+
     /// Record a user decision through the locked store.
     ///
     /// # Errors

@@ -447,6 +447,31 @@ impl ReviewRuntime {
         Ok(finding_id.to_string())
     }
 
+    /// Delete one failed or incomplete run from this session's review store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when review is unavailable or unbound,
+    /// the run is unknown, or the run is still active or carries a verdict.
+    pub fn delete_run(&self, run_id: &str) -> Result<ReviewStateSnapshot, String> {
+        let binding = {
+            let state = lock(&self.state);
+            if let Some(reason) = state.unavailable.clone() {
+                return Err(reason);
+            }
+            state
+                .binding
+                .clone()
+                .ok_or_else(|| "review is not bound to a session".to_string())?
+        };
+        let store = ReviewStore::new(binding.artifact_dir, binding.session_id);
+        store
+            .delete_run(run_id, now_ms())
+            .map_err(|error| format!("review run cannot be deleted: {error}"))?;
+        self.refresh();
+        Ok(self.snapshot())
+    }
+
     /// Update the per-session overrides and apply them to the live lifecycle.
     ///
     /// # Errors

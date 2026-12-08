@@ -102,6 +102,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "harness_refinements",
     "review_get_state",
     "review_run_now",
+    "review_delete_run",
     "review_decide",
     "review_fix_in_new_turn",
     "review_get_settings",
@@ -944,6 +945,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewRunNow {
             active_session_id, ..
         }
+        | DaemonCommand::ReviewDeleteRun {
+            active_session_id, ..
+        }
         | DaemonCommand::ReviewDecide {
             active_session_id, ..
         }
@@ -1081,6 +1085,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
         DaemonCommand::ReviewRunNow { .. } => "review_run_now",
+        DaemonCommand::ReviewDeleteRun { .. } => "review_delete_run",
         DaemonCommand::ReviewDecide { .. } => "review_decide",
         DaemonCommand::ReviewFixInNewTurn { .. } => "review_fix_in_new_turn",
         DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",

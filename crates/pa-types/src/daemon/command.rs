@@ -1015,6 +1015,16 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Delete one failed or incomplete terminal review run from the session's
+    /// audit history. Verdict and active runs are refused.
+    ReviewDeleteRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        run_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// A user decision about one finding chain (#47).
     ReviewDecide {
         #[serde(default, skip_serializing_if = "Option::is_none")]
