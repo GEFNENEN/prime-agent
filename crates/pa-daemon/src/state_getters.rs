@@ -54,6 +54,83 @@ impl Worker {
         )
     }
 
+    /// `get_swarm_board`: the read-only snapshot of the session tree's shared
+    /// swarm board. The board is rooted at the tree's root session artifact
+    /// directory; an unpersisted session has no board.
+    pub(crate) async fn handle_get_swarm_board(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("get_swarm_board") {
+            return response;
+        }
+        let session_file = {
+            let core = self.core.lock().unwrap();
+            core.store
+                .as_ref()
+                .map(|store| store.path.clone())
+                .filter(|path| !path.as_os_str().is_empty())
+        };
+        let Some(session_file) = session_file else {
+            return response_success(
+                None,
+                "get_swarm_board",
+                Some(json!({
+                    "available": false,
+                    "reason": "This session has no durable shared board.",
+                    "latestSeq": 0,
+                    "posts": [],
+                    "claims": [],
+                    "proposals": [],
+                })),
+            );
+        };
+        let read = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<Option<(std::path::PathBuf, Value)>> {
+                let Some(board) =
+                    pa_core::session_engine::swarm_board::swarm_board_path(Some(&session_file))
+                else {
+                    return Ok(None);
+                };
+                let snapshot = pa_core::session_engine::swarm_board::board_snapshot(&board)?;
+                Ok(Some((board, snapshot)))
+            },
+        )
+        .await;
+        let (board, mut snapshot) = match read {
+            Ok(Ok(Some(value))) => value,
+            Ok(Ok(None)) => {
+                return response_success(
+                    None,
+                    "get_swarm_board",
+                    Some(json!({
+                        "available": false,
+                        "reason": "No shared board has been written for this session tree.",
+                        "latestSeq": 0,
+                        "posts": [],
+                        "claims": [],
+                        "proposals": [],
+                    })),
+                );
+            }
+            Ok(Err(error)) => {
+                return response_failure(None, "get_swarm_board", &format!("{error:#}"), None);
+            }
+            Err(error) => {
+                return response_failure(
+                    None,
+                    "get_swarm_board",
+                    &format!("The swarm board reader failed: {error}"),
+                    None,
+                );
+            }
+        };
+        let root_session_id = board
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        snapshot["rootSessionId"] = root_session_id.map_or(Value::Null, Value::String);
+        response_success(None, "get_swarm_board", Some(snapshot))
+    }
+
     /// `get_semantic_edges`: the session tree's folded Verifiers semantic-edge
     /// set (root + descendant child ledgers, including in-memory `--no-session`
     /// runs).

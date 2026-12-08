@@ -675,6 +675,98 @@ pub fn board_tally_snapshot(store: &BoardStore, proposal_id: &str, quorum: Optio
     })
 }
 
+/// A read-only, frontend-facing snapshot of one board: posts, claims, and
+/// per-proposal tallies in stable camelCase fields. A missing board file is
+/// an empty snapshot; a malformed file is an error, never a silent reset.
+///
+/// # Errors
+///
+/// Errors when the board lock or file cannot be read.
+pub fn board_snapshot(board: &Path) -> anyhow::Result<Value> {
+    if !board.is_file() {
+        return Ok(json!({
+            "available": false,
+            "reason": "No shared board has been written for this session tree.",
+            "latestSeq": 0,
+            "posts": [],
+            "claims": [],
+            "proposals": [],
+        }));
+    }
+    read_board(board, |store| {
+        let posts = store
+            .posts
+            .iter()
+            .map(|post| {
+                json!({
+                    "seq": post.seq,
+                    "topic": post.topic,
+                    "author": post.author,
+                    "authorSessionId": post.author_session_id,
+                    "message": post.message,
+                    "key": post.key,
+                    "metadata": post.metadata,
+                    "createdAtMs": post.created_at_ms,
+                })
+            })
+            .collect::<Vec<_>>();
+        let claims = store
+            .claims
+            .values()
+            .map(|claim| {
+                json!({
+                    "key": claim.key,
+                    "owner": claim.owner,
+                    "ownerSessionId": claim.owner_session_id,
+                    "note": claim.note,
+                    "acquiredAtMs": claim.acquired_at_ms,
+                    "expiresAtMs": claim.expires_at_ms,
+                })
+            })
+            .collect::<Vec<_>>();
+        let proposals = store
+            .votes
+            .iter()
+            .map(|(proposal_id, _)| {
+                let tally = board_tally_snapshot(store, proposal_id, None);
+                let votes = tally
+                    .get("votes")
+                    .and_then(Value::as_array)
+                    .map(|votes| {
+                        votes
+                            .iter()
+                            .map(|vote| {
+                                json!({
+                                    "voter": vote.get("voter").cloned().unwrap_or(Value::Null),
+                                    "voterSessionId": vote.get("voter_session_id").cloned().unwrap_or(Value::Null),
+                                    "choice": vote.get("choice").cloned().unwrap_or(Value::Null),
+                                    "rationale": vote.get("rationale").cloned().unwrap_or(Value::Null),
+                                    "votedAtMs": vote.get("voted_at_ms").cloned().unwrap_or(Value::Null),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "proposalId": proposal_id,
+                    "counts": tally.get("counts").cloned().unwrap_or_else(|| json!({})),
+                    "totalVoters": tally.get("total_voters").cloned().unwrap_or_else(|| json!(0)),
+                    "leader": tally.get("leader").cloned().unwrap_or(Value::Null),
+                    "tied": tally.get("tied").cloned().unwrap_or_else(|| json!(false)),
+                    "votes": votes,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "available": true,
+            "latestSeq": store.latest_seq(),
+            "posts": posts,
+            "claims": claims,
+            "proposals": proposals,
+        }))
+    })
+}
+
 /// Record or update this session's vote on a proposal and answer the vote
 /// with the live tally. The vote store stays bounded: at most
 /// [`SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL`] voters per proposal and at most

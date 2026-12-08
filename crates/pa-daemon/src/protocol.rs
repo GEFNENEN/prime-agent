@@ -94,6 +94,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_connection_state",
     "get_messages",
     "get_rlm_children",
+    "get_swarm_board",
     "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
@@ -742,6 +743,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetRlmChildren {
             active_session_id, ..
         }
+        | DaemonCommand::GetSwarmBoard {
+            active_session_id, ..
+        }
         | DaemonCommand::GetSemanticEdges {
             active_session_id, ..
         }
@@ -1069,6 +1073,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetMessages { .. } => "get_messages",
         DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
+        DaemonCommand::GetSwarmBoard { .. } => "get_swarm_board",
         DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
