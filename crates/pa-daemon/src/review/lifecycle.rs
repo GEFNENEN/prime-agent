@@ -150,12 +150,23 @@ pub struct ReviewDeliveryBatch {
     pub message: String,
 }
 
+/// One finding snapshot carried by a continuation turn. The transcript card
+/// uses it so history does not depend on the finding still being open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewContinuationFinding {
+    pub finding_id: String,
+    pub severity: ReviewSeverity,
+    pub summary: String,
+}
+
 /// One host continuation turn for the listed finding chains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewContinuationTurn {
     pub kind: ReviewContinuationKind,
     pub turn_id: String,
     pub finding_ids: Vec<String>,
+    pub findings: Vec<ReviewContinuationFinding>,
     pub message: String,
 }
 
@@ -1137,6 +1148,14 @@ impl ReviewLifecycle {
             kind,
             turn_id,
             finding_ids: started,
+            findings: selected
+                .iter()
+                .map(|finding| ReviewContinuationFinding {
+                    finding_id: finding.finding_id.clone(),
+                    severity: finding.severity,
+                    summary: finding.summary.clone(),
+                })
+                .collect(),
             message,
         }))
     }

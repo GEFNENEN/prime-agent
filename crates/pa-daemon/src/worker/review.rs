@@ -589,6 +589,7 @@ fn admit_review_continuation(
             "kind": turn.kind,
             "turnId": turn.turn_id,
             "findingIds": turn.finding_ids,
+            "findings": turn.findings,
         },
         "timestamp": crate::review::now_ms(),
     });
