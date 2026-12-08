@@ -31,8 +31,8 @@ use super::evidence::{
 };
 use super::limits::{
     REVIEW_FILE_READ_CHAR_CAP, REVIEW_FINAL_RESERVE_SECONDS, REVIEW_MAX_FILE_READS,
-    REVIEW_MAX_MISSING_EVIDENCE, REVIEW_MAX_MISSING_EVIDENCE_CHARS, REVIEW_MAX_OUTPUT_TOKENS,
-    REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS, REVIEW_TOTAL_INPUT_CHAR_CAP,
+    REVIEW_MAX_MISSING_EVIDENCE, REVIEW_MAX_MISSING_EVIDENCE_CHARS, REVIEW_MAX_TIMEOUT_SECONDS,
+    REVIEW_MIN_TIMEOUT_SECONDS, REVIEW_TOTAL_INPUT_CHAR_CAP,
 };
 use super::prompt::{
     build_initial_user_prompt, final_candidates, finalization_notice, parse_review_reply,
@@ -61,6 +61,7 @@ pub struct ReviewEngineConfig {
     pub session_id: String,
     pub model: ReviewModelSelection,
     pub timeout_seconds: u64,
+    pub max_output_tokens: u64,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -283,6 +284,7 @@ impl ReviewEngine {
                 &context,
                 self.config.model.reasoning,
                 &self.config.session_id,
+                self.config.max_output_tokens,
                 call_deadline,
                 self.config.cancel.as_ref(),
             )
@@ -885,6 +887,7 @@ async fn call_model(
     context: &Context,
     reasoning: Option<ModelThinkingLevel>,
     session_id: &str,
+    max_output_tokens: u64,
     deadline: Instant,
     cancel: Option<&CancellationToken>,
 ) -> CallOutcome {
@@ -907,8 +910,10 @@ async fn call_model(
     let call_cancel = CancellationToken::new();
     let cancel_guard = CancelOnDrop(call_cancel.clone());
     let request_model = auth.request_model.unwrap_or_else(|| model.model.clone());
+    // Zero means no explicit ceiling: let the provider/model default apply.
+    let max_tokens = (max_output_tokens > 0).then_some(max_output_tokens);
     let mut options = pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
-        max_tokens: Some(REVIEW_MAX_OUTPUT_TOKENS),
+        max_tokens,
         timeout_ms: Some(timeout_ms),
         signal: Some(call_cancel.clone()),
         api_key: auth.api_key,

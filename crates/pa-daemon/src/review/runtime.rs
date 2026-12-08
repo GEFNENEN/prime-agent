@@ -58,6 +58,7 @@ pub struct ReviewRunPlan {
     pub binding: ReviewBinding,
     pub model: Option<ReviewModelSetting>,
     pub timeout_seconds: u64,
+    pub max_output_tokens: u64,
     pub cancel: CancellationToken,
 }
 
@@ -655,6 +656,7 @@ impl ReviewRuntime {
             binding,
             model: state.connection.model.clone(),
             timeout_seconds: state.connection.timeout_seconds,
+            max_output_tokens: state.connection.max_output_tokens,
             cancel,
         })
     }

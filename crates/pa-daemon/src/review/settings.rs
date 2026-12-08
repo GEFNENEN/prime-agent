@@ -18,7 +18,8 @@ use pa_types::daemon::DaemonReviewModel;
 use serde::{Deserialize, Serialize};
 
 use super::limits::{
-    REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS,
+    REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_MAX_TIMEOUT_SECONDS,
+    REVIEW_MIN_TIMEOUT_SECONDS,
 };
 use super::schema::{now_ms, REVIEWS_DIR_NAME};
 
@@ -27,6 +28,10 @@ pub const REVIEW_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 /// The connection-level reviewer settings file under the agent dir.
 pub const REVIEW_SETTINGS_FILE_NAME: &str = "review-settings.json";
+
+fn default_max_output_tokens() -> u64 {
+    REVIEW_DEFAULT_OUTPUT_TOKENS
+}
 
 /// The per-session override file inside the session's `reviews/` directory.
 pub const REVIEW_SESSION_SETTINGS_FILE_NAME: &str = "settings.json";
@@ -90,6 +95,9 @@ pub struct ConnectionReviewSettings {
     #[serde(default)]
     pub model: Option<ReviewModelSetting>,
     pub timeout_seconds: u64,
+    /// 0 disables the explicit output cap; other values are sent unchanged.
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u64,
     pub default_enabled: bool,
     #[serde(default)]
     pub updated_at: i64,
@@ -101,6 +109,7 @@ impl Default for ConnectionReviewSettings {
             schema_version: REVIEW_SETTINGS_SCHEMA_VERSION,
             model: None,
             timeout_seconds: REVIEW_DEFAULT_TIMEOUT_SECONDS,
+            max_output_tokens: REVIEW_DEFAULT_OUTPUT_TOKENS,
             default_enabled: false,
             updated_at: 0,
         }
@@ -116,6 +125,7 @@ impl ConnectionReviewSettings {
         ReviewSettingsView {
             model: self.model.as_ref().map(ReviewModelSetting::to_wire),
             timeout_seconds: self.timeout_seconds,
+            max_output_tokens: self.max_output_tokens,
             default_enabled: self.default_enabled,
             configured: self.model.is_some(),
             updated_at: self.updated_at,
@@ -129,6 +139,7 @@ impl ConnectionReviewSettings {
 pub struct ReviewSettingsView {
     pub model: Option<DaemonReviewModel>,
     pub timeout_seconds: u64,
+    pub max_output_tokens: u64,
     pub default_enabled: bool,
     pub configured: bool,
     pub updated_at: i64,
@@ -141,6 +152,7 @@ pub struct ReviewSettingsUpdate {
     #[allow(clippy::option_option)] // absent keeps, null clears, an object replaces
     pub model: Option<Option<ReviewModelSetting>>,
     pub timeout_seconds: Option<u64>,
+    pub max_output_tokens: Option<u64>,
     pub default_enabled: Option<bool>,
 }
 
@@ -249,6 +261,9 @@ pub fn update_connection_settings(
     }
     if let Some(timeout) = update.timeout_seconds {
         settings.timeout_seconds = validate_timeout(timeout)?;
+    }
+    if let Some(max_output_tokens) = update.max_output_tokens {
+        settings.max_output_tokens = max_output_tokens;
     }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;

@@ -666,6 +666,7 @@ impl Supervisor {
             DaemonCommand::ReviewUpdateSettings {
                 model,
                 timeout_seconds,
+                max_output_tokens,
                 default_enabled,
                 ..
             } => {
@@ -682,6 +683,7 @@ impl Supervisor {
                         let update = crate::review::ReviewSettingsUpdate {
                             model,
                             timeout_seconds: *timeout_seconds,
+                            max_output_tokens: *max_output_tokens,
                             default_enabled: *default_enabled,
                         };
                         match crate::review::update_connection_settings(

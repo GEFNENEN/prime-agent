@@ -64,7 +64,7 @@ FINAL RESULT RULES
 - Only raise a finding supported by the provided evidence. Cite the strongest evidence available.
 - "resolved" and "withdrawn" may contain only keys from the open findings provided in this run, and only after re-checking the evidence. Silence never closes a finding.
 - Do not close a finding you did not re-check.
-- Keep details concise. The output limit is 4,096 tokens; a truncated reply fails the run.
+- Keep details concise. The review output budget is configurable; a truncated reply fails the run.
 
 You have a bounded budget: 40k characters of timeline, 24k of diff, 16k of docs, 16k per requested file, about 120k total input, and at most six file reads. After the budget is exhausted, return the best supported final result instead of requesting more."#;
 

@@ -552,6 +552,7 @@ fn spawn_review(
             session_id: plan.binding.session_id.clone(),
             model: selection,
             timeout_seconds: plan.timeout_seconds,
+            max_output_tokens: plan.max_output_tokens,
             cancel: Some(plan.cancel.clone()),
         })
         .run(ReviewRunInput {

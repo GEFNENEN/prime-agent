@@ -1,10 +1,10 @@
 //! Native review execution limits (#55).
 //!
-//! The reviewer's cost controls are fixed by #52: one bounded evidence pack
-//! per run, at most six daemon-mediated file reads, a 4,096-token output
-//! ceiling, and a 60–900 second wall-clock budget with 30 seconds reserved
-//! for the final structured result. These constants are the single source of
-//! truth the engine, the prompt, and the client-facing settings use.
+//! The reviewer's cost controls: one bounded evidence pack per run, at most
+//! six daemon-mediated file reads, a configurable output ceiling (default
+//! 8,192 tokens), and a 60–900 second wall-clock budget with 30 seconds
+//! reserved for the final structured result. These constants are the single
+//! source of truth the engine, the prompt, and the client-facing settings use.
 
 /// The hard cap on daemon-mediated read-only file requests in one run.
 pub const REVIEW_MAX_FILE_READS: usize = 6;
@@ -24,8 +24,9 @@ pub const REVIEW_FILE_READ_CHAR_CAP: usize = 16_000;
 /// The whole evidence pack cap, in characters.
 pub const REVIEW_TOTAL_INPUT_CHAR_CAP: usize = 120_000;
 
-/// The reviewer output cap, in tokens.
-pub const REVIEW_MAX_OUTPUT_TOKENS: u64 = 4_096;
+/// The default reviewer output budget, in tokens. The connection setting
+/// overrides it; there is no daemon-enforced range.
+pub const REVIEW_DEFAULT_OUTPUT_TOKENS: u64 = 8_192;
 
 /// The default review wall-clock budget, in seconds.
 pub const REVIEW_DEFAULT_TIMEOUT_SECONDS: u64 = 120;
