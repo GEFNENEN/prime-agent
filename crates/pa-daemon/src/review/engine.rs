@@ -282,6 +282,7 @@ impl ReviewEngine {
                 resolved,
                 &context,
                 self.config.model.reasoning,
+                &self.config.session_id,
                 call_deadline,
                 self.config.cancel.as_ref(),
             )
@@ -883,6 +884,7 @@ async fn call_model(
     model: &ResolvedReviewModel,
     context: &Context,
     reasoning: Option<ModelThinkingLevel>,
+    session_id: &str,
     deadline: Instant,
     cancel: Option<&CancellationToken>,
 ) -> CallOutcome {
@@ -911,6 +913,11 @@ async fn call_model(
         signal: Some(call_cancel.clone()),
         api_key: auth.api_key,
         headers: auth.headers.map(|headers| headers.into_iter().collect()),
+        // A review is a one-off prompt in the session's conversation: it keeps the
+        // conversation id (cache key and opencode routing) but never takes or replaces
+        // the session's Codex WebSocket and its continuation.
+        session_id: Some(session_id.to_string()),
+        transport: Some(pa_ai::types::Transport::Sse),
         ..Default::default()
     });
     options.reasoning = reasoning;
