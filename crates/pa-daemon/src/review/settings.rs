@@ -357,7 +357,10 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("review settings {} cannot be read: {error}", path.display())),
+        Err(error) => Err(format!(
+            "review settings {} cannot be read: {error}",
+            path.display()
+        )),
     }
 }
 
@@ -379,6 +382,10 @@ fn write_settings<T: Serialize>(path: &Path, settings: &T) -> Result<(), String>
     let mut content = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("review settings cannot be serialized: {error}"))?;
     content.push('\n');
-    super::store::atomic_write_private(path, &content)
-        .map_err(|error| format!("review settings {} cannot be written: {error}", path.display()))
+    super::store::atomic_write_private(path, &content).map_err(|error| {
+        format!(
+            "review settings {} cannot be written: {error}",
+            path.display()
+        )
+    })
 }

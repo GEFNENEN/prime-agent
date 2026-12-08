@@ -231,7 +231,7 @@ fn user_text(content: &UserContent) -> String {
             .iter()
             .filter_map(|part| match part {
                 UserPart::Text(text) => Some(text.text.as_str()),
-                UserPart::Image(_) => None,
+                UserPart::Image(_) | UserPart::Video(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n")

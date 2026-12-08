@@ -348,7 +348,7 @@ impl ReviewLifecycle {
         config: ReviewLifecycleConfig,
     ) -> Result<Self, ReviewStoreError> {
         let state = store.load()?;
-        let mut lifecycle = Self {
+        let lifecycle = Self {
             store,
             enabled: config.enabled,
             auto_continue: config.auto_continue,

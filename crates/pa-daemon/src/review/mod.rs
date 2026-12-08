@@ -60,13 +60,6 @@ pub use runtime::{
     ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime, ReviewSink,
     ReviewStateSnapshot,
 };
-pub use settings::{
-    connection_settings_path, model_from_wire, read_connection_settings, read_session_settings,
-    session_settings_path, update_connection_settings, update_session_settings,
-    validate_timeout, ConnectionReviewSettings, ReviewEnableOverride, ReviewModelSetting,
-    ReviewSettingsUpdate, ReviewSettingsView, SessionReviewSettings, REVIEW_SETTINGS_FILE_NAME,
-    REVIEW_SETTINGS_SCHEMA_VERSION,
-};
 pub use schema::{
     active_decision, now_ms, ReviewChangeAction, ReviewClosure, ReviewClosureKind,
     ReviewContinuation, ReviewContinuationKind, ReviewDecision, ReviewDecisionKind, ReviewDelivery,
@@ -75,5 +68,12 @@ pub use schema::{
     ReviewRunChange, ReviewRunStatus, ReviewSeverity, ReviewState, ReviewTrigger, REVIEWS_DIR_NAME,
     REVIEW_CLOSED_FINDING_CAP, REVIEW_DELIVERY_TTL_MS, REVIEW_RUN_CAP, REVIEW_STATE_FILE_NAME,
     REVIEW_STATE_MAX_BYTES, REVIEW_STATE_SCHEMA_VERSION,
+};
+pub use settings::{
+    connection_settings_path, model_from_wire, read_connection_settings, read_session_settings,
+    session_settings_path, update_connection_settings, update_session_settings, validate_timeout,
+    ConnectionReviewSettings, ReviewEnableOverride, ReviewModelSetting, ReviewSettingsUpdate,
+    ReviewSettingsView, SessionReviewSettings, REVIEW_SETTINGS_FILE_NAME,
+    REVIEW_SETTINGS_SCHEMA_VERSION,
 };
 pub use store::{review_state_path, ReviewStore, ReviewStoreError};

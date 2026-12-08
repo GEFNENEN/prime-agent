@@ -72,7 +72,7 @@ pub(crate) fn client_command_payload(
 impl Supervisor {
     /// Register the connection, serve it, then deregister and arm the
     /// owner-disconnect cleanup (TS socket `cleanup`) on every exit path.
-    pub(super) async fn handle_client(
+    pub(crate) async fn handle_client(
         self: Arc<Self>,
         stream: Box<dyn TransportStream>,
     ) -> Result<()> {
@@ -652,18 +652,15 @@ impl Supervisor {
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::ReviewGetSettings { .. } => {
-                let response = match crate::review::read_connection_settings(
-                    &self.options.agent_dir,
-                ) {
-                    Ok(settings) => response_success(
-                        Some(&command_id),
-                        &type_name,
-                        Some(json!({ "settings": settings.view() })),
-                    ),
-                    Err(error) => {
-                        response_failure(Some(&command_id), &type_name, &error, None)
-                    }
-                };
+                let response =
+                    match crate::review::read_connection_settings(&self.options.agent_dir) {
+                        Ok(settings) => response_success(
+                            Some(&command_id),
+                            &type_name,
+                            Some(json!({ "settings": settings.view() })),
+                        ),
+                        Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                    };
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::ReviewUpdateSettings {
@@ -675,13 +672,12 @@ impl Supervisor {
                 let parsed = match model {
                     None => Ok(None),
                     Some(None) => Ok(Some(None)),
-                    Some(Some(value)) => crate::review::model_from_wire(value)
-                        .map(|model| Some(Some(model))),
+                    Some(Some(value)) => {
+                        crate::review::model_from_wire(value).map(|model| Some(Some(model)))
+                    }
                 };
                 let response = match parsed {
-                    Err(error) => {
-                        response_failure(Some(&command_id), &type_name, &error, None)
-                    }
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
                     Ok(model) => {
                         let update = crate::review::ReviewSettingsUpdate {
                             model,
@@ -819,6 +815,29 @@ impl Supervisor {
                         session_id,
                         entry_id,
                         *usage,
+                    )
+                    .await;
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::WorkerChildOutcome {
+                worker_token,
+                child_active_session_id,
+                child_session_file,
+                child_session_id,
+                outcome,
+                ..
+            } => {
+                let response = self
+                    .handle_worker_child_outcome(
+                        &command_id,
+                        &type_name,
+                        crate::supervisor_roster::WorkerChildOutcomeUpdate {
+                            worker_token,
+                            child_active_session_id,
+                            child_session_file: child_session_file.as_deref(),
+                            child_session_id: child_session_id.as_deref(),
+                            outcome: outcome.clone(),
+                        },
                     )
                     .await;
                 (vec![response_line(&response)], false)

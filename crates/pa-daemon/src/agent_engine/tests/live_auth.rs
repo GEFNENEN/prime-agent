@@ -1482,57 +1482,114 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     pa_ai::registry::register_builtin_api_providers();
 }
 
-    /// The session-scoped account override rides the same per-call resolution:
-    /// setting it switches the served key, clearing it restores the create key
-    /// (or the store when the create carried no key), and another provider is
-    /// unaffected.
-    #[test]
-    fn a_session_account_override_serves_and_clears_without_touching_the_store() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let agent_dir = dir.path().join("agent");
-        write_credential_backed_faux_provider(&agent_dir);
-        write_oauth_credential(&agent_dir, "stored-access");
-        let engine = live_auth_engine(dir.path(), Some("sk-create"), "battery", "mock-1");
-        let model = engine.resolve_model().expect("the custom model resolves");
-        assert_eq!(
-            engine.resolve_request_auth(&model).api_key.as_deref(),
-            Some("sk-create")
-        );
-        assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
-        assert_eq!(
-            engine.resolve_request_auth(&model).api_key.as_deref(),
-            Some("sk-account")
-        );
-        assert_eq!(
-            engine.request_api_key_override("battery").as_deref(),
-            Some("sk-account")
-        );
-        assert!(engine.set_request_api_key_override("battery", None));
-        assert_eq!(
-            engine.resolve_request_auth(&model).api_key.as_deref(),
-            Some("sk-create"),
-            "clearing the account override restores the create-time key"
-        );
-        assert_eq!(engine.request_api_key_override("battery"), None);
-    }
+/// The session-scoped account override rides the same per-call resolution:
+/// setting it switches the served key, clearing it restores the create key
+/// (or the store when the create carried no key), and another provider is
+/// unaffected.
+#[test]
+fn a_session_account_override_serves_and_clears_without_touching_the_store() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_credential_backed_faux_provider(&agent_dir);
+    write_oauth_credential(&agent_dir, "stored-access");
+    let engine = live_auth_engine(dir.path(), Some("sk-create"), "battery", "mock-1");
+    let model = engine.resolve_model().expect("the custom model resolves");
+    assert_eq!(
+        engine.resolve_request_auth(&model).api_key.as_deref(),
+        Some("sk-create")
+    );
+    assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
+    assert_eq!(
+        engine.resolve_request_auth(&model).api_key.as_deref(),
+        Some("sk-account")
+    );
+    assert_eq!(
+        engine.request_api_key_override("battery").as_deref(),
+        Some("sk-account")
+    );
+    assert!(engine.set_request_api_key_override("battery", None));
+    assert_eq!(
+        engine.resolve_request_auth(&model).api_key.as_deref(),
+        Some("sk-create"),
+        "clearing the account override restores the create-time key"
+    );
+    assert_eq!(engine.request_api_key_override("battery"), None);
+}
 
-    /// With no create key, clearing the account override falls back to the store.
-    #[test]
-    fn clearing_a_session_account_override_falls_back_to_the_store() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let agent_dir = dir.path().join("agent");
-        write_credential_backed_faux_provider(&agent_dir);
-        write_oauth_credential(&agent_dir, "stored-access");
-        let engine = live_auth_engine(dir.path(), None, "battery", "mock-1");
-        let model = engine.resolve_model().expect("the custom model resolves");
-        assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
-        assert_eq!(
-            engine.resolve_request_auth(&model).api_key.as_deref(),
-            Some("sk-account")
-        );
-        assert!(engine.set_request_api_key_override("battery", None));
-        assert_eq!(
-            engine.resolve_request_auth(&model).api_key.as_deref(),
-            Some("stored-access")
-        );
-    }
+/// With no create key, clearing the account override falls back to the store.
+#[test]
+fn clearing_a_session_account_override_falls_back_to_the_store() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_credential_backed_faux_provider(&agent_dir);
+    write_oauth_credential(&agent_dir, "stored-access");
+    let engine = live_auth_engine(dir.path(), None, "battery", "mock-1");
+    let model = engine.resolve_model().expect("the custom model resolves");
+    assert!(engine.set_request_api_key_override("battery", Some("sk-account".to_string())));
+    assert_eq!(
+        engine.resolve_request_auth(&model).api_key.as_deref(),
+        Some("sk-account")
+    );
+    assert!(engine.set_request_api_key_override("battery", None));
+    assert_eq!(
+        engine.resolve_request_auth(&model).api_key.as_deref(),
+        Some("stored-access")
+    );
+}
+#[test]
+fn missing_api_key_preflight_points_at_shipped_readme() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir: dir.path().join("agent"),
+        provider: Some("openai-codex".to_string()),
+        model: Some("gpt-5.1".to_string()),
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: Some(true),
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    admit(&engine, "hello".to_string(), &mut events);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Done(Err(error)) => Some(error.as_str()),
+            _ => None,
+        })
+        .expect("missing-key preflight should emit Done(Err)");
+    assert!(
+        error.starts_with(
+            "No API key found for openai-codex.\n\nUse /login to log into a provider via OAuth or API key. See:\n"
+        ),
+        "unexpected error message: {error}"
+    );
+    assert!(
+        !error.contains("providers.md") && !error.contains("models.md"),
+        "removed docs paths must not appear: {error}"
+    );
+    let after_see = error.split_once("See:\n").expect("See: section").1;
+    let paths: Vec<&str> = after_see
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(paths.len(), 1, "expected one shipped README path: {error}");
+    let readme = std::path::Path::new(paths[0]);
+    assert_eq!(
+        readme.file_name().and_then(|name| name.to_str()),
+        Some("README.md"),
+        "expected README.md path: {error}"
+    );
+    assert!(
+        readme.is_file(),
+        "pointed documentation file must exist on disk: {}",
+        readme.display()
+    );
+}

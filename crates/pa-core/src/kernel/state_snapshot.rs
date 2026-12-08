@@ -187,7 +187,10 @@ mod tests {
         let artifacts = dir.path();
         assert!(!snapshot_available_in(artifacts), "no payload yet");
         std::fs::write(snapshot_path_in(artifacts), b"").unwrap();
-        assert!(!snapshot_available_in(artifacts), "a 0-byte payload is no state");
+        assert!(
+            !snapshot_available_in(artifacts),
+            "a 0-byte payload is no state"
+        );
         std::fs::write(snapshot_path_in(artifacts), b"payload").unwrap();
         assert!(snapshot_available_in(artifacts));
         arm_discard_marker(artifacts).unwrap();

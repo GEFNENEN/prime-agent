@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt;
 use pa_core::auth::{AuthCredential, AuthStorage};
 use pa_core::opencode_go::accounts::OpenCodeGoAccountStore;
 use pa_core::opencode_go::quota::{
     fetch_usage, iso8601_utc, usage_base, UsageStatus, UsageWindows,
 };
-use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -231,14 +231,15 @@ async fn build_state(worker: &Worker, refresh: bool, include_all_quotas: bool) -
     let account_list = store.accounts().to_vec();
     let mut account_quotas: HashMap<String, Value> = HashMap::new();
     if include_all_quotas {
-        let fetched = futures::stream::iter(account_list.iter().cloned().map(|account| async move {
-            let id = account.id.clone();
-            let quota = quota_data(Some(account.id), Some(account.key), refresh).await;
-            (id, quota)
-        }))
-        .buffer_unordered(ALL_QUOTA_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+        let fetched =
+            futures::stream::iter(account_list.iter().cloned().map(|account| async move {
+                let id = account.id.clone();
+                let quota = quota_data(Some(account.id), Some(account.key), refresh).await;
+                (id, quota)
+            }))
+            .buffer_unordered(ALL_QUOTA_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
         account_quotas.extend(fetched);
     }
     let quota = if include_all_quotas {

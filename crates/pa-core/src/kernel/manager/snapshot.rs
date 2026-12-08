@@ -414,9 +414,10 @@ impl Inner {
             // Register the waiter before the check: a settle between the two
             // cannot be missed.
             let idle = self.busy_notify.notified();
-            let foreground_running = lock(&self.guarded).active_executions.iter().any(|execution| {
-                !execution.detached.load(std::sync::atomic::Ordering::SeqCst)
-            });
+            let foreground_running = lock(&self.guarded)
+                .active_executions
+                .iter()
+                .any(|execution| !execution.detached.load(std::sync::atomic::Ordering::SeqCst));
             if !foreground_running {
                 return;
             }

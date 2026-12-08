@@ -17,13 +17,12 @@ use serde_json::{json, Value};
 use super::turn::TurnRunner;
 use super::{
     checkpoint_queue_recovery, emit_worker_event_with, response_failure, response_success,
-    QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, TurnPolicy, Worker, WorkNotify,
+    QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, TurnPolicy, WorkNotify, Worker,
 };
 use crate::protocol::DaemonResponse;
 use crate::review::{
     current_workspace_fingerprint, decision_kind, fix_status_text, manual_status_text,
-    run_status_text,
-    ReviewEffectPayload, ReviewEnableOverride, ReviewEngine, ReviewEngineConfig,
+    run_status_text, ReviewEffectPayload, ReviewEnableOverride, ReviewEngine, ReviewEngineConfig,
     ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection, ReviewModelSetting,
     ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink, ReviewTurnKind, ReviewTurnWork,
 };
@@ -498,7 +497,9 @@ fn spawn_review(
     let agent_dir = agent_dir.to_path_buf();
     tokio::spawn(async move {
         let timeline = {
-            let core = core.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let core = core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             core.store
                 .as_ref()
                 .map_or_else(Vec::default, crate::session_store::SessionFile::messages)
@@ -566,7 +567,9 @@ fn admit_review_continuation(
         "timestamp": crate::review::now_ms(),
     });
     {
-        let mut core = core.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut core = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         core.follow_up.push_back(QueuedItem {
             priority: QueuePriority::Background,
             preview: None,
@@ -600,7 +603,9 @@ pub(crate) async fn observe_from_core(
     user_bash: &Arc<crate::user_bash::UserBash>,
 ) -> ReviewObservation {
     let (active_turn, queued_user_input) = {
-        let core = core.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let core = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             core.busy,
             !core.steering.is_empty() || !core.follow_up.is_empty(),

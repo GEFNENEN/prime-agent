@@ -20,13 +20,13 @@ use tokio_util::sync::CancellationToken;
 use super::engine::ReviewRunReport;
 use super::lifecycle::{
     FixInNewTurnOutcome, ManualReviewStatus, ReviewContinuationTurn, ReviewLifecycle,
-    ReviewLifecycleAction,
-    ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent, ReviewLifecycleState,
-    ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
+    ReviewLifecycleAction, ReviewLifecycleConfig, ReviewLifecycleEffect, ReviewLifecycleEvent,
+    ReviewLifecycleState, ReviewObservation, ReviewStartRequest, ReviewTurnKind, ReviewTurnWork,
 };
 use super::merge::ReviewDecisionInput;
 use super::schema::{
-    now_ms, ReviewDecisionKind, ReviewFindingStatus, ReviewReadModel, ReviewRunStatus, ReviewTrigger,
+    now_ms, ReviewDecisionKind, ReviewFindingStatus, ReviewReadModel, ReviewRunStatus,
+    ReviewTrigger,
 };
 use super::settings::{
     read_connection_settings, read_session_settings, update_session_settings,
@@ -360,10 +360,10 @@ impl ReviewRuntime {
             };
             if let Some(turn) = result.turn {
                 let event = turn.event();
-                let lifecycle_state = state.lifecycle.as_ref().map_or(
-                    ReviewLifecycleState::Disabled,
-                    ReviewLifecycle::state,
-                );
+                let lifecycle_state = state
+                    .lifecycle
+                    .as_ref()
+                    .map_or(ReviewLifecycleState::Disabled, ReviewLifecycle::state);
                 payloads.push(Self::state_payload(
                     &state,
                     lifecycle_state,
@@ -472,15 +472,16 @@ impl ReviewRuntime {
             let mut effects = Vec::new();
             if state.unavailable.is_none() && state.lifecycle.is_some() {
                 let effective = settings.enabled.resolve(state.connection.default_enabled);
-                let (enable_changed, auto_changed) = state.lifecycle.as_ref().map_or(
-                    (false, false),
-                    |lifecycle| {
-                        (
-                            lifecycle.is_enabled() != effective,
-                            lifecycle.auto_continue() != settings.auto_continue,
-                        )
-                    },
-                );
+                let (enable_changed, auto_changed) =
+                    state
+                        .lifecycle
+                        .as_ref()
+                        .map_or((false, false), |lifecycle| {
+                            (
+                                lifecycle.is_enabled() != effective,
+                                lifecycle.auto_continue() != settings.auto_continue,
+                            )
+                        });
                 if enable_changed {
                     let outcome = state
                         .lifecycle
@@ -504,7 +505,13 @@ impl ReviewRuntime {
                 .map(|effect| Self::payload_for(&state, effect))
                 .collect();
             if payloads.is_empty() {
-                payloads.push(Self::snapshot_payload(&state, None, Vec::new(), Vec::new(), None));
+                payloads.push(Self::snapshot_payload(
+                    &state,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ));
             }
             payloads
         };
@@ -522,8 +529,7 @@ impl ReviewRuntime {
                 .iter()
                 .map(|effect| Self::payload_for(&state, effect))
                 .collect();
-            if let (true, Some(lifecycle)) =
-                (state.unavailable.is_none(), state.lifecycle.as_ref())
+            if let (true, Some(lifecycle)) = (state.unavailable.is_none(), state.lifecycle.as_ref())
             {
                 let _ = lifecycle.expire_deliveries(now_ms());
             }
@@ -788,10 +794,7 @@ impl ReviewRuntime {
         effects
     }
 
-    fn payload_for(
-        state: &RuntimeState,
-        effect: &ReviewLifecycleEffect,
-    ) -> ReviewEffectPayload {
+    fn payload_for(state: &RuntimeState, effect: &ReviewLifecycleEffect) -> ReviewEffectPayload {
         ReviewEffectPayload {
             session_id: state.session_id(),
             revision: state.revision,

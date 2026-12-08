@@ -24,8 +24,8 @@ pub(crate) struct HostedConfig {
     pub(crate) queue: tokio::sync::Mutex<()>,
     pub(crate) published: tokio::sync::Mutex<Vec<SessionConfigOption>>,
     pub(crate) models: tokio::sync::Mutex<Vec<pa_types::ai::Model>>,
-    /// The selected model's context window, in tokens; `0` while unknown.
-    /// The ACP event loop reads it to size the `usage_update` meter.
+    /// Active model's context window (tokens), refreshed alongside the
+    /// pickers so `usage_update.size` tracks model switches and failover.
     pub(crate) context_window: std::sync::atomic::AtomicU64,
 }
 
@@ -302,24 +302,39 @@ pub(super) async fn fetch_available_models(
     Ok(serde_json::from_value(models).unwrap_or_default())
 }
 
-/// The selected model's context window from the discovered catalog: the
-/// entry matching the live `{provider, id}` pair. `0` when either side is
-/// unknown, which suppresses the meter instead of drawing a false size.
-pub(super) fn current_context_window(state: Option<&Value>, models: &[pa_types::ai::Model]) -> u64 {
-    let Some(state) = state else {
-        return 0;
-    };
-    let model = &state["model"];
-    let (Some(provider), Some(id)) = (
-        model.get("provider").and_then(Value::as_str),
-        model.get("id").and_then(Value::as_str),
-    ) else {
-        return 0;
-    };
-    models
-        .iter()
-        .find(|candidate| candidate.provider == provider && candidate.id == id)
-        .map_or(0, |candidate| candidate.context_window)
+/// Extract the active model's context window from `get_connection_state`
+/// (falling back to the discovered model catalog when `contextUsage` is absent).
+pub(super) fn context_window_from_state(
+    state: Option<&Value>,
+    models: &[pa_types::ai::Model],
+) -> u64 {
+    if let Some(window) = state
+        .and_then(|state| state.pointer("/contextUsage/contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|&window| window > 0)
+    {
+        return window;
+    }
+    if let Some(window) = state
+        .and_then(|state| state.pointer("/model/contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|&window| window > 0)
+    {
+        return window;
+    }
+    if let Some(current) =
+        state.and_then(|state| PickerModel::from_connection_state(&state["model"]))
+    {
+        if let Some(model) = models
+            .iter()
+            .find(|model| model.provider == current.provider && model.id == current.id)
+        {
+            if model.context_window > 0 {
+                return model.context_window;
+            }
+        }
+    }
+    0
 }
 
 /// Build the pickers from one connection state (the shared computation's
@@ -360,11 +375,13 @@ pub(super) async fn refresh_wire_config(
         ));
     };
     let models = config.models.lock().await;
+    let window = context_window_from_state(Some(&state), &models);
+    if window > 0 {
+        config
+            .context_window
+            .store(window, std::sync::atomic::Ordering::Relaxed);
+    }
     let options = picker_options_from_state(Some(&state), &models);
-    config.context_window.store(
-        current_context_window(Some(&state), &models),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     drop(models);
     publish_config_options(producer, &config.published, options.clone()).await;
     Ok(options)

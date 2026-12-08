@@ -278,7 +278,11 @@ fn slice_lines(
                 ));
             }
             let end = end.min(line_count);
-            numbered_lines(text, usize::from(start), Some(usize::from(end)))
+            numbered_lines(
+                text,
+                usize::try_from(start).unwrap_or(usize::MAX),
+                Some(usize::try_from(end).unwrap_or(usize::MAX)),
+            )
         }
     };
     Ok(truncate_chars(&numbered, max_chars))

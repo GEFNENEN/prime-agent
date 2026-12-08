@@ -1,13 +1,13 @@
 //! Refinement completion, fenced to the session that scheduled it.
 
 use super::{
-    EventPump, SessionCore, Worker, emit_refinement_event_for_generation,
-    emit_refinement_row_for_generation, refine_complete_event,
+    emit_refinement_event_for_generation, emit_refinement_row_for_generation,
+    refine_complete_event, EventPump, SessionCore, Worker,
 };
-use crate::protocol::{DaemonResponse, response_failure, response_success};
+use crate::protocol::{response_failure, response_success, DaemonResponse};
 use pa_core::refinement::{
-    HarnessScope, get_global_harness_state_dir, get_local_harness_state_dir, load_harness_state,
-    resolve_project_scope,
+    get_global_harness_state_dir, get_local_harness_state_dir, load_harness_state,
+    resolve_project_scope, HarnessScope,
 };
 use pa_core::session_engine::harness_digest::session_artifact_dir_for_log;
 use pa_core::session_engine::refine::RefinementSource;

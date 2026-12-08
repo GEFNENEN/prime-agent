@@ -11,23 +11,29 @@ use serde::Deserialize as _;
 use serde_json::{json, Value};
 
 use super::meta::{prime_agent_meta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta};
-use super::types::{AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
+use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
 
 /// Correlates streamed chunks with their owning assistant message (the
-/// daemon stream carries the delta on `assistantMessageEvent`) and bash
-/// output chunks with the run that produced them.
+/// daemon stream carries the delta on `assistantMessageEvent`), bash
+/// output chunks with the run that produced them, and session-level
+/// context-window / cumulative cost accounting for `usage_update` frames.
 #[derive(Debug, Default)]
 pub struct WireMappingState {
     next_assistant_message_sequence: u64,
     active_assistant_message_id: Option<String>,
     active_bash_run_id: Option<String>,
-    /// The selected model's context window in tokens, refreshed by the
-    /// transport from the live picker state. `0` means "not known yet" and
-    /// suppresses the `usage_update` meter rather than reporting a size of 0.
-    pub context_window: u64,
+    context_window: u64,
+    cumulative_cost_usd: f64,
+    has_cost: bool,
 }
 
 impl WireMappingState {
+    /// Update the live model context window used as `size` in `usage_update`
+    /// notifications.
+    pub fn set_context_window(&mut self, context_window: u64) {
+        self.context_window = context_window;
+    }
+
     fn start_assistant_message(&mut self) -> String {
         self.next_assistant_message_sequence += 1;
         let id = format!(
@@ -66,6 +72,38 @@ pub fn assistant_stop(event: &Value) -> Option<AssistantStop> {
         stop_reason: message
             .get("stopReason")
             .and_then(|value| pa_types::ai::StopReason::deserialize(value).ok()),
+    })
+}
+
+/// Token usage from one settled assistant `message_end` event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssistantUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: u64,
+}
+
+/// Extract token usage from a valid assistant `message_end` event
+/// (skipping aborted and error stops, matching `pa_types::usage`).
+pub fn assistant_usage(event: &Value) -> Option<AssistantUsage> {
+    if event.get("type").and_then(Value::as_str) != Some("message_end") {
+        return None;
+    }
+    let message = event.get("message")?;
+    let usage = pa_types::usage::valid_assistant_usage(message)?;
+    let input_tokens = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cached_read_tokens = usage.get("cacheRead").and_then(Value::as_u64);
+    let cached_write_tokens = usage.get("cacheWrite").and_then(Value::as_u64);
+    let total_tokens = pa_types::usage::calculate_context_tokens(&usage);
+    Some(AssistantUsage {
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        total_tokens,
     })
 }
 
@@ -121,18 +159,34 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
             }
         }
         "message_end" => {
-            let message = event.get("message");
-            if message
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                != Some("assistant")
-            {
-                return Vec::new();
+            let mut updates = Vec::new();
+            if let Some(message) = event.get("message") {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    state.active_assistant_message_id = None;
+                    if let Some(usage) = pa_types::usage::valid_assistant_usage(message) {
+                        let used = pa_types::usage::calculate_context_tokens(&usage);
+                        let cost_delta = usage
+                            .get("cost")
+                            .and_then(|cost| cost.get("total"))
+                            .and_then(Value::as_f64)
+                            .filter(|amount| amount.is_finite() && *amount >= 0.0);
+                        if let Some(delta) = cost_delta {
+                            state.cumulative_cost_usd += delta;
+                            state.has_cost = true;
+                        }
+                        let cost = state.has_cost.then(|| AcpCost {
+                            amount: state.cumulative_cost_usd,
+                            currency: "USD".to_string(),
+                        });
+                        updates.push(AcpSessionUpdate::UsageUpdate {
+                            used,
+                            size: state.context_window,
+                            cost,
+                        });
+                    }
+                }
             }
-            state.active_assistant_message_id = None;
-            usage_update(message, state.context_window)
-                .into_iter()
-                .collect()
+            updates
         }
         "tool_execution_start" => {
             let tool_call_id = event
@@ -152,10 +206,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 None
             };
             let title = if pa_types::ai::is_python_tool_name(&tool_name) {
-                cell.as_deref().and_then(cell_label).map_or_else(
-                    || "Python cell".to_string(),
-                    |label| format!("Python: {label}"),
-                )
+                "Python cell".to_string()
             } else {
                 tool_name.clone()
             };
@@ -170,6 +221,22 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 },
             }]
         }
+        "tool_execution_update" => {
+            let tool_call_id = event
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let Some(text) = tool_result_text(event.get("partialResult")) else {
+                return Vec::new();
+            };
+            vec![AcpSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                status: Some(AcpToolStatus::InProgress),
+                content: Some(vec![super::types::ToolCallContent::new(text)]),
+                meta: None,
+            }]
+        }
         "tool_execution_end" => {
             let tool_call_id = event
                 .get("toolCallId")
@@ -180,8 +247,13 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 .get("isError")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let text = tool_result_text(event.get("result"));
-            let rich = ipython_rich_output(event.get("result"));
+            let result = event.get("result");
+            let mut content_blocks = Vec::new();
+            if let Some(text) = tool_result_text(result) {
+                content_blocks.push(super::types::ToolCallContent::new(text));
+            }
+            content_blocks.extend(tool_result_images(result));
+            let rich = ipython_rich_output(result);
             let update = AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 status: Some(if is_error {
@@ -189,7 +261,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 } else {
                     AcpToolStatus::Completed
                 }),
-                content: text.map(|text| vec![super::types::ToolCallContent::new(text)]),
+                content: (!content_blocks.is_empty()).then_some(content_blocks),
                 meta: rich.map(|rich| {
                     prime_agent_meta(&PrimeAgentSessionMeta {
                         ipython: Some(rich),
@@ -425,40 +497,6 @@ fn bash_tool_call_id(run_id: Option<String>) -> String {
     }
 }
 
-/// The `usage_update` a settled assistant message contributes: its context
-/// tokens (the same count `session_stats` reports) over the selected model's
-/// window. No known window, or a usage that does not count (aborted, errored,
-/// empty), means no meter rather than a false reading.
-fn usage_update(message: Option<&Value>, context_window: u64) -> Option<AcpSessionUpdate> {
-    if context_window == 0 {
-        return None;
-    }
-    let used = pa_types::usage::calculate_context_tokens(&pa_types::usage::valid_assistant_usage(
-        message?,
-    )?);
-    (used > 0).then_some(AcpSessionUpdate::UsageUpdate {
-        used,
-        size: context_window,
-    })
-}
-
-/// A one-line label for a Python cell: its first non-blank line, whitespace
-/// collapsed, capped so the ACP command title stays readable in a client's
-/// timeline. `None` when the code carries no printable line.
-fn cell_label(code: &str) -> Option<String> {
-    const MAX_CHARS: usize = 60;
-    let line = code.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let mut label: String = collapsed.chars().take(MAX_CHARS).collect();
-    if collapsed.chars().count() > MAX_CHARS {
-        label.push('\u{2026}');
-    }
-    Some(label)
-}
-
 /// TS `toolResultText`: the text of a tool result, wherever the engine
 /// carries it. Empty text blocks drop out before the join and an empty
 /// text yields `None`, so no update carries empty content (the TS call
@@ -489,6 +527,27 @@ fn tool_result_text(result: Option<&Value>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+/// Extract image content blocks from a tool result for ACP `tool_call_update` content.
+fn tool_result_images(result: Option<&Value>) -> Vec<super::types::ToolCallContent> {
+    let Some(content) = result
+        .and_then(|result| result.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    content
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                return None;
+            }
+            let data = block.get("data").and_then(Value::as_str)?;
+            let mime_type = block.get("mimeType").and_then(Value::as_str)?;
+            Some(super::types::ToolCallContent::image(data, mime_type))
+        })
+        .collect()
+}
+
 /// Decoded byte length of a base64 payload, without materializing it.
 fn base64_byte_length(data: &str) -> u64 {
     let padding = if data.ends_with("==") {
@@ -516,10 +575,13 @@ fn ipython_rich_output(result: Option<&Value>) -> Option<Value> {
                     if let Some(path) = attachment.get("path").and_then(Value::as_str) {
                         row.insert("path".to_string(), json!(path));
                     }
-                    if let Some(bytes) = attachment
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .map(base64_byte_length)
+                    if let Some(bytes) =
+                        attachment.get("bytes").and_then(Value::as_u64).or_else(|| {
+                            attachment
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .map(base64_byte_length)
+                        })
                     {
                         row.insert("bytes".to_string(), json!(bytes));
                     }
@@ -635,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_and_completions_map_to_acp_shapes() {
+    fn tool_calls_and_completions_map_like_the_ts_adapter() {
         let mut state = WireMappingState::default();
         let updates = wire_updates(
             &json!({
@@ -648,7 +710,7 @@ mod tests {
         );
         let value = serde_json::to_value(&updates[0]).unwrap();
         assert_eq!(value["sessionUpdate"], "tool_call");
-        assert_eq!(value["title"], "Python: print(1)");
+        assert_eq!(value["title"], "Python cell");
         assert_eq!(value["rawInput"], json!({ "code": "print(1)" }));
         let updates = wire_updates(
             &json!({
@@ -663,127 +725,6 @@ mod tests {
         assert_eq!(value["sessionUpdate"], "tool_call_update");
         assert_eq!(value["status"], "completed");
         assert_eq!(value["content"][0]["content"]["text"], "1\n");
-    }
-
-    #[test]
-    fn a_settled_assistant_message_reports_the_context_window() {
-        let mut state = WireMappingState {
-            context_window: 200_000,
-            ..WireMappingState::default()
-        };
-        let updates = wire_updates(
-            &json!({
-                "type": "message_end",
-                "message": {
-                    "role": "assistant",
-                    "usage": { "input": 1_000, "output": 40, "cacheRead": 500, "cacheWrite": 25 },
-                },
-            }),
-            &mut state,
-        );
-        let value = serde_json::to_value(&updates[0]).unwrap();
-        assert_eq!(value["sessionUpdate"], "usage_update");
-        assert_eq!(value["used"], 1_565);
-        assert_eq!(value["size"], 200_000);
-    }
-
-    #[test]
-    fn a_reported_total_wins_over_the_field_sum() {
-        let mut state = WireMappingState {
-            context_window: 8_192,
-            ..WireMappingState::default()
-        };
-        let updates = wire_updates(
-            &json!({
-                "type": "message_end",
-                "message": {
-                    "role": "assistant",
-                    "usage": { "totalTokens": 700, "input": 10, "output": 5 },
-                },
-            }),
-            &mut state,
-        );
-        let value = serde_json::to_value(&updates[0]).unwrap();
-        assert_eq!(value["used"], 700);
-    }
-
-    #[test]
-    fn no_known_window_or_no_usage_reports_no_meter() {
-        let mut state = WireMappingState::default();
-        let settled = json!({
-            "type": "message_end",
-            "message": { "role": "assistant", "usage": { "input": 10 } },
-        });
-        assert_eq!(wire_updates(&settled, &mut state), Vec::new());
-
-        let mut sized = WireMappingState {
-            context_window: 8_192,
-            ..WireMappingState::default()
-        };
-        let unused = json!({
-            "type": "message_end",
-            "message": { "role": "assistant", "usage": { "input": 0 } },
-        });
-        assert_eq!(wire_updates(&unused, &mut sized), Vec::new());
-
-        let bare = json!({ "type": "message_end", "message": { "role": "assistant" } });
-        assert_eq!(wire_updates(&bare, &mut sized), Vec::new());
-
-        let aborted = json!({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "aborted",
-                "usage": { "input": 900 },
-            },
-        });
-        assert_eq!(wire_updates(&aborted, &mut sized), Vec::new());
-    }
-
-    #[test]
-    fn a_python_cell_title_names_its_first_line() {
-        assert_eq!(
-            cell_label("import os\nprint(1)").as_deref(),
-            Some("import os")
-        );
-        assert_eq!(
-            cell_label("\n\n  r = await bash(\"git status\")  \nprint(r)").as_deref(),
-            Some("r = await bash(\"git status\")")
-        );
-        assert_eq!(
-            cell_label("print(1)\nprint(2)").as_deref(),
-            Some("print(1)")
-        );
-        assert_eq!(cell_label(" \n\t\n"), None);
-        assert_eq!(cell_label(""), None);
-    }
-
-    #[test]
-    fn a_python_cell_title_collapses_whitespace_and_caps_its_length() {
-        assert_eq!(
-            cell_label("rows   =   load(  path )").as_deref(),
-            Some("rows = load( path )")
-        );
-        let long = "x".repeat(80);
-        let label = cell_label(&long).unwrap();
-        assert_eq!(label.chars().count(), 61);
-        assert!(label.ends_with('\u{2026}'));
-    }
-
-    #[test]
-    fn a_blank_python_cell_keeps_the_generic_title() {
-        let mut state = WireMappingState::default();
-        let updates = wire_updates(
-            &json!({
-                "type": "tool_execution_start",
-                "toolCallId": "call-1",
-                "toolName": "ipython",
-                "args": { "code": "\n  \n" },
-            }),
-            &mut state,
-        );
-        let value = serde_json::to_value(&updates[0]).unwrap();
-        assert_eq!(value["title"], "Python cell");
     }
 
     #[test]
@@ -1015,6 +956,165 @@ mod tests {
                 "target": "peer-session",
                 "deliveryStatus": "queued",
             })
+        );
+    }
+
+    #[test]
+    fn assistant_message_end_emits_usage_update_and_accumulates_cost() {
+        let mut state = WireMappingState::default();
+        state.set_context_window(128_000);
+        let first = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "toolUse",
+                "usage": {
+                    "input": 100,
+                    "output": 40,
+                    "cacheRead": 20,
+                    "cacheWrite": 10,
+                    "totalTokens": 170,
+                    "cost": { "total": 0.0025 },
+                },
+            },
+        });
+        let updates = wire_updates(&first, &mut state);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].to_bare_value(),
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 170,
+                "size": 128_000,
+                "cost": { "amount": 0.0025, "currency": "USD" },
+            })
+        );
+        assert_eq!(
+            assistant_usage(&first),
+            Some(AssistantUsage {
+                input_tokens: 100,
+                output_tokens: 40,
+                cached_read_tokens: Some(20),
+                cached_write_tokens: Some(10),
+                total_tokens: 170,
+            })
+        );
+
+        let second = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 200,
+                    "output": 50,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 250,
+                    "cost": { "total": 0.005 },
+                },
+            },
+        });
+        let updates = wire_updates(&second, &mut state);
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "usage_update");
+        assert_eq!(value["used"], 250);
+        assert_eq!(value["size"], 128_000);
+        let amount = value["cost"]["amount"].as_f64().unwrap();
+        assert!((amount - 0.0075).abs() < 1e-12, "cumulative cost: {amount}");
+        assert_eq!(value["cost"]["currency"], "USD");
+
+        // Error and aborted stops emit no usage_update and return no usage.
+        for stop_reason in ["error", "aborted"] {
+            let skipped = json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": stop_reason,
+                    "usage": { "input": 10, "output": 5, "totalTokens": 15, "cost": { "total": 1.0 } },
+                },
+            });
+            assert!(wire_updates(&skipped, &mut state).is_empty());
+            assert_eq!(assistant_usage(&skipped), None);
+        }
+    }
+
+    #[test]
+    fn tool_execution_update_maps_live_python_chunks() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "tool_execution_update",
+                "toolCallId": "py-1",
+                "partialResult": {
+                    "content": [{ "type": "text", "text": "hello stdout\n" }],
+                    "details": { "status": "ok" },
+                },
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "tool_call_update");
+        assert_eq!(value["toolCallId"], "py-1");
+        assert_eq!(value["status"], "in_progress");
+        assert_eq!(
+            value["content"],
+            json!([{ "type": "content", "content": { "type": "text", "text": "hello stdout\n" } }])
+        );
+
+        let empty = wire_updates(
+            &json!({
+                "type": "tool_execution_update",
+                "toolCallId": "py-1",
+                "partialResult": { "content": [{ "type": "text", "text": "" }] },
+            }),
+            &mut state,
+        );
+        assert!(empty.is_empty(), "empty partial updates emit no frame");
+    }
+
+    #[test]
+    fn tool_execution_end_maps_acp_image_content_and_ipython_attachments() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "py-2",
+                "isError": false,
+                "result": {
+                    "content": [
+                        { "type": "text", "text": "rendered" },
+                        { "type": "image", "data": "iVBORw==", "mimeType": "image/png" },
+                    ],
+                    "details": {
+                        "attachments": [
+                            { "mimeType": "image/png", "path": "/tmp/a.png", "bytes": 4 },
+                            { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "data": "QUJDRA==" },
+                        ],
+                    },
+                },
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "tool_call_update");
+        assert_eq!(value["status"], "completed");
+        assert_eq!(
+            value["content"],
+            json!([
+                { "type": "content", "content": { "type": "text", "text": "rendered" } },
+                { "type": "content", "content": { "type": "image", "data": "iVBORw==", "mimeType": "image/png" } },
+            ])
+        );
+        assert_eq!(
+            namespaced(&updates[0])["ipython"]["attachments"],
+            json!([
+                { "mimeType": "image/png", "path": "/tmp/a.png", "bytes": 4 },
+                { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "bytes": 4 },
+            ])
         );
     }
 }
