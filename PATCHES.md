@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `975d70dd7`（v0.10.7，2026-12-07；2026-12-08 merge 合入）
-版本：`0.10.7+custom.69`
-补丁数：**43**
+版本：`0.10.7+custom.70`
+补丁数：**44**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -51,3 +51,4 @@
 | 60 | feat | 前置 system prompt：`PREPEND_SYSTEM.md` 发现与可重复的 `--prepend-system-prompt` | `a9e5bf70a` |
 | 61 | fix | review 请求显式带上会话身份 | `af18d6172` |
 | 62 | feat | review 支持删除失败与未完成的运行 | `80ad5c3a3` |
+| 63 | feat | review 输出 token 预算可配置 | `ea9c7a1ca` |
