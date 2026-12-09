@@ -543,8 +543,9 @@ fn apply_resolution(
 }
 
 /// Record a user decision. `not_issue`/`wont_fix` close the current finding
-/// and suppress the chain; `reopen` revokes that suppression and reopens the
-/// finding. Active decisions are never removed here.
+/// and suppress the chain; `reopen` revokes that suppression, reopens the
+/// finding, and resets its one-continuation budget. Active decisions are never
+/// removed here.
 ///
 /// # Errors
 ///
@@ -582,6 +583,11 @@ pub fn record_decision(
             ReviewDecisionKind::Reopen => {
                 finding.status = ReviewFindingStatus::Open;
                 finding.closure = None;
+                // Reopening is an explicit request to act again. A chain that
+                // already spent its one continuation would otherwise show an
+                // open finding with no legal Fix action, so give it a fresh
+                // budget. Reviewer re-raises still preserve the budget.
+                finding.continuation = None;
                 finding.reopened_at = Some(input.now_ms);
                 finding.delivery = ReviewDelivery::default();
             }
@@ -777,6 +783,48 @@ pub fn rearm_open_deliveries(state: &mut ReviewState, now: i64) -> usize {
         touch(state, now);
     }
     armed
+}
+
+/// Clear a continuation that predates the latest explicit user reopen.
+///
+/// Older daemons recorded `reopen` without resetting the one-continuation
+/// budget. An open finding in that shape would show a Fix action that the
+/// daemon rejects, so normalize it on lifecycle open. Reviewer re-raises never
+/// add a `reopen` decision and keep their budget.
+#[must_use]
+pub fn reset_reopened_continuations(state: &mut ReviewState, now: i64) -> bool {
+    let indices: Vec<usize> = state
+        .findings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, finding)| {
+            let continuation = finding.continuation.as_ref()?;
+            if finding.status != ReviewFindingStatus::Open {
+                return None;
+            }
+            let reopened = state.decisions.iter().any(|decision| {
+                decision.kind == ReviewDecisionKind::Reopen
+                    && decision.revoked_at.is_none()
+                    && decision.at > continuation.at
+                    && (decision.finding_id.as_deref() == Some(finding.finding_id.as_str())
+                        || decision.key == finding.key
+                        || (decision.normalized == finding.normalized
+                            && decision.path == finding.path))
+            });
+            reopened.then_some(index)
+        })
+        .collect();
+    if indices.is_empty() {
+        return false;
+    }
+    let revision = touch(state, now);
+    for index in indices {
+        let finding = &mut state.findings[index];
+        finding.continuation = None;
+        finding.updated_at = now;
+        finding.updated_revision = revision;
+    }
+    true
 }
 
 /// Record the one host continuation a chain may receive. The record is copied

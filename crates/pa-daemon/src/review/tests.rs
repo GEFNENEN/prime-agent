@@ -460,6 +460,97 @@ fn a_new_occurrence_keeps_the_chain_and_its_continuation_budget() {
 }
 
 #[test]
+fn reopen_resets_the_used_continuation_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let first = begin(&store, 1_000);
+    complete(
+        &store,
+        first,
+        ReviewRunStatus::Findings,
+        vec![candidate("a", "fp-a", ReviewSeverity::Blocker)],
+        2_000,
+    );
+    let finding_id = store.load().expect("load").findings[0].finding_id.clone();
+    store
+        .set_continuation(
+            &finding_id,
+            ReviewContinuationKind::Manual,
+            None,
+            Some("turn-1".to_string()),
+            2_500,
+        )
+        .expect("continuation");
+
+    store
+        .record_decision(ReviewDecisionInput {
+            key: "a".to_string(),
+            normalized: "a".to_string(),
+            path: "src/a.rs".to_string(),
+            kind: ReviewDecisionKind::Reopen,
+            note: None,
+            finding_id: Some(finding_id),
+            now_ms: 3_000,
+        })
+        .expect("reopen");
+
+    let state = store.load().expect("load");
+    let finding = &state.findings[0];
+    assert_eq!(finding.status, ReviewFindingStatus::Open);
+    assert!(finding.closure.is_none());
+    assert!(finding.continuation.is_none());
+    assert_eq!(finding.reopened_at, Some(3_000));
+}
+
+#[test]
+fn a_legacy_reopen_clears_the_stale_continuation_on_open() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let first = begin(&store, 1_000);
+    complete(
+        &store,
+        first,
+        ReviewRunStatus::Findings,
+        vec![candidate("a", "fp-a", ReviewSeverity::Nit)],
+        2_000,
+    );
+    let finding_id = store.load().expect("load").findings[0].finding_id.clone();
+    store
+        .set_continuation(
+            &finding_id,
+            ReviewContinuationKind::Manual,
+            None,
+            Some("turn-1".to_string()),
+            2_500,
+        )
+        .expect("continuation");
+    store
+        .update(|state| {
+            state.findings[0].reopened_at = Some(3_000);
+            state.decisions.push(ReviewDecision {
+                key: "a".to_string(),
+                normalized: "a".to_string(),
+                path: "src/a.rs".to_string(),
+                kind: ReviewDecisionKind::Reopen,
+                severity: Some(ReviewSeverity::Nit),
+                note: None,
+                at: 3_000,
+                finding_id: Some(finding_id),
+                revoked_at: None,
+            });
+            Ok(())
+        })
+        .expect("decision");
+
+    let mut state = store.load().expect("load");
+    assert!(super::merge::reset_reopened_continuations(
+        &mut state, 4_000
+    ));
+    assert!(state.findings[0].continuation.is_none());
+    assert_eq!(state.findings[0].reopened_at, Some(3_000));
+}
+
+#[test]
 fn a_rejected_write_keeps_the_previous_whole_state() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = test_store(&temp);

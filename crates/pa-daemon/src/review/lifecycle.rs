@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::engine::ReviewRunReport;
+use super::merge;
 use super::schema::{
     now_ms, ReviewContinuationKind, ReviewDeliveryStatus, ReviewEvidence, ReviewFinding,
     ReviewFindingStatus, ReviewRunStatus, ReviewSeverity, ReviewState, ReviewTrigger,
@@ -403,7 +404,16 @@ impl ReviewLifecycle {
         store: ReviewStore,
         config: ReviewLifecycleConfig,
     ) -> Result<Self, ReviewStoreError> {
-        let state = store.load()?;
+        let mut state = store.load()?;
+        let now = now_ms();
+        let mut normalized = state.clone();
+        if merge::reset_reopened_continuations(&mut normalized, now) {
+            store.update(|state| {
+                let _ = merge::reset_reopened_continuations(state, now);
+                Ok(())
+            })?;
+            state = store.load()?;
+        }
         let lifecycle = Self {
             store,
             enabled: config.enabled,
@@ -419,7 +429,6 @@ impl ReviewLifecycle {
             pending_auto: None,
             next_attempt: 0,
         };
-        let now = now_ms();
         if state.runs.iter().any(|run| run.status.is_running()) {
             lifecycle.store.interrupt_running_runs(now)?;
         }
