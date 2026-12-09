@@ -1,8 +1,8 @@
 # 当前补丁
 
 基线：`upstream/main` @ `975d70dd7`（v0.10.7，2026-12-07；2026-12-08 merge 合入）
-版本：`0.10.7+custom.72`
-补丁数：**47**
+版本：`0.10.7+custom.73`
+补丁数：**48**
 
 只列当前实际保留的补丁。每条的原理、改动文件和验证记录在对应提交里；删除/合并历史查 `git log`。
 
@@ -55,3 +55,4 @@
 | 64 | feat | review 在继续轮次上快照 findings | `b15fc9ba3` |
 | 65 | feat | review 失败重试与活动尝试取消（含 `format_retries` 设置、失败类型与尝试链） | `7449dff56` |
 | 66 | feat | review 运行绑定到对应 transcript turn（`turnId` / `source_turn_id`） | `bc226b275` |
+| 67 | feat | 会话摘要暴露实时 `reviewing` 标志（侧栏扫描行） | `584d86981` |
