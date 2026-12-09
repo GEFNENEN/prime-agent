@@ -162,6 +162,12 @@ impl ReviewRuntime {
         *lock(&self.sink) = Some(sink);
     }
 
+    /// Whether one native review engine attempt is running right now. Pending
+    /// automatic/manual reviews do not count; this is the live sidebar scan.
+    pub fn is_active(&self) -> bool {
+        lock(&self.state).active.is_some()
+    }
+
     /// Bind (or rebind) the runtime to one session. A rebind cancels the old
     /// attempt and never carries the old session's fences over.
     pub fn bind(&self, binding: &ReviewBinding) {

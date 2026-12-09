@@ -69,6 +69,11 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     pub is_streaming: bool,
+    /// True while this session has an active native review engine attempt.
+    /// The sidebar uses it for the reviewing row scan; it is not the client's
+    /// current-tab review slice.
+    #[serde(default)]
+    pub reviewing: bool,
     pub is_compacting: bool,
     /// True while the session is parked waiting out a provider-reported
     /// usage reset (TS `session.isQuotaParked`); the parked banner names the wake time.

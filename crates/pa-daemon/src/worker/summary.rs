@@ -60,6 +60,9 @@ impl Worker {
         // The one summary composer: the roster feed, `get_state`, and list rows
         // all serve it, so the live flags never drift between surfaces.
         let mut summary = session_summary(core, inputs);
+        // The live review runtime owns the authoritative active-attempt flag;
+        // the free composer leaves it false for saved/test summaries.
+        summary.reviewing = self.review.is_active();
         // The roster-delta counter at snapshot time: the pull gate orders the
         // summary against its watermark, so a delta still in flight when the pull
         // answered is dropped instead of overwriting the pull's fresher state.
@@ -605,6 +608,7 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         cwd: core.cwd.clone(),
         thinking_level: Some(inputs.thinking_level),
         is_streaming: streaming,
+        reviewing: false,
         is_compacting: compacting,
         is_quota_parked: Some(inputs.quota_parked),
         is_bash_running: Some(inputs.bash_running),
