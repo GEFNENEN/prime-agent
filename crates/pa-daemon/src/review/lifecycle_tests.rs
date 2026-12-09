@@ -1,6 +1,6 @@
 //! Focused lifecycle tests (#56): substantive classification, child/background
 //! holds, manual Review now queueing, user-turn delivery fences, the 24-hour
-//! TTL, reviewer-off behavior, failure/inconclusive auto gating, the
+//! TTL, auto-off/manual behavior, failure/inconclusive auto gating, the
 //! one-continuation-per-chain budget, and generation staleness. They use the
 //! real locked store; no provider call is involved.
 
@@ -336,13 +336,13 @@ fn expired_advice_is_not_delivered() {
 }
 
 #[test]
-fn reviewer_off_cancels_delivery_and_reenable_rearms_it() {
+fn auto_off_keeps_pending_advice_and_manual_review() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut lifecycle = open_lifecycle(&temp, true, false);
     seed_finding(&lifecycle, "a", ReviewSeverity::Blocker, "fp-a");
 
     let off = lifecycle.set_enabled(false).expect("disable");
-    assert!(off
+    assert!(!off
         .events
         .iter()
         .any(|event| matches!(event, ReviewLifecycleEvent::DeliveryCancelled { .. })));
@@ -350,35 +350,57 @@ fn reviewer_off_cancels_delivery_and_reenable_rearms_it() {
     assert_eq!(state.findings[0].status, ReviewFindingStatus::Open);
     assert_eq!(
         state.findings[0].delivery.status,
-        ReviewDeliveryStatus::NotDelivered
+        ReviewDeliveryStatus::Pending
     );
-    assert_eq!(
-        lifecycle.manual_review_now(&observation()).status,
-        ManualReviewStatus::Disabled
-    );
-    let idle = lifecycle.on_turn_settled(substantive(), &observation());
-    assert!(idle.actions.is_empty());
-
-    let on = lifecycle.set_enabled(true).expect("enable");
-    assert!(on
-        .events
-        .iter()
-        .any(|event| matches!(event, ReviewLifecycleEvent::DeliveryPending { .. })));
-    let delivered = lifecycle
-        .on_turn_started(ReviewTurnKind::User, "fp-a")
-        .expect("user start");
-    assert!(delivered
-        .actions
-        .iter()
-        .any(|action| matches!(action, ReviewLifecycleAction::Deliver(_))));
+    let manual = lifecycle.manual_review_now(&observation());
+    assert_eq!(manual.status, ManualReviewStatus::Started);
+    assert!(manual.request.is_some());
 }
 
 #[test]
-fn reviewer_off_cancels_the_active_run() {
+fn auto_off_keeps_the_active_manual_run() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut lifecycle = open_lifecycle(&temp, true, false);
     let started = lifecycle.manual_review_now(&observation());
     let request = started.request.expect("manual request");
+    lifecycle
+        .store()
+        .begin_run(BeginReviewRun {
+            trigger: request.trigger,
+            generation: request.generation,
+            source_seq: request.source_seq,
+            source_turn_id: None,
+            retry_of_run_id: None,
+            settings: None,
+            provider: None,
+            model: None,
+            now_ms: now_ms(),
+        })
+        .expect("begin run");
+
+    let off = lifecycle.set_enabled(false).expect("disable");
+    assert!(!off
+        .actions
+        .iter()
+        .any(|action| matches!(action, ReviewLifecycleAction::CancelActiveReview)));
+    let state = lifecycle.store().load().expect("load");
+    assert_eq!(state.runs[0].status, ReviewRunStatus::Running);
+    assert!(state.active_run_id.is_some());
+}
+
+#[test]
+fn auto_off_cancels_the_active_post_turn_run() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    let effect = lifecycle.on_turn_settled(substantive(), &observation());
+    let request = effect
+        .actions
+        .into_iter()
+        .find_map(|action| match action {
+            ReviewLifecycleAction::StartReview(request) => Some(request),
+            _ => None,
+        })
+        .expect("post-turn request");
     lifecycle
         .store()
         .begin_run(BeginReviewRun {
@@ -780,9 +802,9 @@ fn failure_and_inconclusive_never_arm_auto_continue() {
 }
 
 #[test]
-fn auto_continue_is_opt_in_and_once_per_chain() {
+fn auto_continue_is_opt_in_and_independent_of_auto_review() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let mut lifecycle = open_lifecycle(&temp, true, false);
+    let mut lifecycle = open_lifecycle(&temp, false, false);
     let (_, report) = seed_finding(&lifecycle, "a", ReviewSeverity::Blocker, "fp-a");
     lifecycle
         .on_review_finished(None, &report, &observation())
@@ -1111,7 +1133,7 @@ fn retry_rejects_moved_state_fingerprint_and_nonretryable_failure() {
 }
 
 #[test]
-fn retry_is_disabled_with_the_reviewer() {
+fn retry_is_independent_of_auto_review() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut lifecycle = open_lifecycle(&temp, false, false);
     assert_eq!(
@@ -1119,6 +1141,6 @@ fn retry_is_disabled_with_the_reviewer() {
             .retry_review("missing-run", &observation(), "fp-a")
             .expect("retry")
             .status,
-        RetryReviewStatus::Disabled
+        RetryReviewStatus::NotFound
     );
 }

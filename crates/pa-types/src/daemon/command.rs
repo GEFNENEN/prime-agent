@@ -135,8 +135,9 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
-/// The tri-state per-session review enable override (#53): `inherit` follows
-/// the connection's `defaultEnabled`; `on`/`off` are explicit.
+/// The tri-state per-session automatic-review override (#53): `inherit`
+/// follows the connection's `defaultEnabled`; `on`/`off` are explicit. Manual
+/// Review and Fix do not depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonReviewEnable {
@@ -165,6 +166,18 @@ pub struct DaemonReviewModel {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+}
+
+/// The language for human-readable review prose. Protocol tokens, paths,
+/// finding keys, and quoted evidence stay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutputLanguage {
+    /// Match the latest human user message; fall back to English.
+    #[default]
+    Auto,
+    English,
+    SimplifiedChinese,
 }
 
 /// Client commands, tagged by `type`. Every variant carries `id` (bare
@@ -1069,8 +1082,8 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     /// The connection-level reviewer settings (#52): model, timeout, output
-    /// budget, format retries, and the per-session default. Connection-scoped,
-    /// so it carries no session selector.
+    /// budget, format retries, prose language, and the per-session default.
+    /// Connection-scoped, so it carries no session selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1097,13 +1110,16 @@ pub enum DaemonCommand {
         max_output_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format_retries: Option<u64>,
+        /// Human-readable review prose language. Absent keeps the stored value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_language: Option<ReviewOutputLanguage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// The per-session review overrides (#53): tri-state enable and the
-    /// auto-continue opt-in.
+    /// The per-session review overrides (#53): tri-state automatic-review
+    /// switch and the auto-continue opt-in.
     ReviewUpdateSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

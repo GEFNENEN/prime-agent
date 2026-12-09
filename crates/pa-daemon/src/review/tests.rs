@@ -713,6 +713,7 @@ fn a_retry_appends_to_the_source_chain_and_keeps_its_settings() {
         timeout_seconds: 300,
         max_output_tokens: 8_192,
         format_retries: 2,
+        output_language: Default::default(),
     };
     let second = store
         .begin_run(BeginReviewRun {

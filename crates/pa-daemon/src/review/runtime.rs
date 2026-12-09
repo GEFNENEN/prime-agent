@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pa_types::daemon::DaemonReviewDecision;
+use pa_types::daemon::{DaemonReviewDecision, ReviewOutputLanguage};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +65,7 @@ pub struct ReviewRunPlan {
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
     pub format_retries: u64,
+    pub output_language: ReviewOutputLanguage,
     pub cancel: CancellationToken,
 }
 
@@ -94,10 +95,14 @@ pub struct ReviewStateSnapshot {
     #[serde(flatten)]
     pub model: ReviewReadModel,
     pub lifecycle_state: Option<ReviewLifecycleState>,
+    /// Whether automatic post-turn review is enabled. Manual Review and Fix do
+    /// not depend on this field.
     pub enabled: bool,
     pub auto_continue: bool,
     pub enable_override: ReviewEnableOverride,
     pub settings: ReviewSettingsView,
+    /// Whether a manual Review now request can start. This is independent of
+    /// the automatic-review switch.
     pub can_run_now: bool,
     pub can_run_now_reason: String,
     pub unavailable_reason: Option<String>,
@@ -214,16 +219,13 @@ impl ReviewRuntime {
         }
     }
 
-    /// Whether the reviewer is bound, available, and enabled. The worker skips
-    /// the workspace fingerprint probe otherwise.
+    /// Whether the reviewer is bound and available for a manual run. The
+    /// auto-review switch does not gate this probe: manual Review and Fix still
+    /// need the current workspace fingerprint.
     #[must_use]
     pub fn wants_fingerprint(&self) -> bool {
         let state = lock(&self.state);
-        state.unavailable.is_none()
-            && state
-                .lifecycle
-                .as_ref()
-                .is_some_and(ReviewLifecycle::is_enabled)
+        state.unavailable.is_none() && state.connection.model.is_some() && state.lifecycle.is_some()
     }
 
     /// The reason review cannot run, when it cannot.
@@ -726,8 +728,6 @@ impl ReviewRuntime {
             .map_or(state.session.auto_continue, ReviewLifecycle::auto_continue);
         let (can_run_now, can_run_now_reason) = if state.unavailable.is_some() {
             (false, "unavailable")
-        } else if !enabled {
-            (false, "disabled")
         } else {
             (true, "ready")
         };
@@ -784,6 +784,7 @@ impl ReviewRuntime {
             timeout_seconds: state.connection.timeout_seconds,
             max_output_tokens: state.connection.max_output_tokens,
             format_retries: state.connection.format_retries,
+            output_language: state.connection.output_language,
         };
         Ok(ReviewRunPlan {
             attempt: request.attempt,
@@ -798,6 +799,7 @@ impl ReviewRuntime {
             timeout_seconds: state.connection.timeout_seconds,
             max_output_tokens: state.connection.max_output_tokens,
             format_retries: state.connection.format_retries,
+            output_language: state.connection.output_language,
             cancel,
         })
     }

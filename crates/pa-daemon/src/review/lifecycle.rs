@@ -32,9 +32,11 @@ const AUTO_CONTINUATION_HEADER: &str = "Auto-continue is enabled and a native re
 /// The per-session review switches the worker resolves from settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReviewLifecycleConfig {
-    /// Whether the reviewer is enabled for this session. Default off.
+    /// Whether automatic post-turn review is enabled for this session.
+    /// Manual Review and Fix do not depend on this flag. Default off.
     pub enabled: bool,
-    /// Whether auto-continue is opted in for this session. Default off.
+    /// Whether auto-continue is opted in for this session. Default off. It is
+    /// independent of manual availability and the automatic-review switch.
     pub auto_continue: bool,
 }
 
@@ -42,12 +44,12 @@ pub struct ReviewLifecycleConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewLifecycleState {
-    /// The reviewer is off for this session.
+    /// Review state is unavailable or the runtime is not bound.
     Disabled,
-    /// Enabled and with no review running or parked.
+    /// No review is running or parked; automatic review may be on or off.
     Idle,
-    /// A substantive turn is waiting for an active review or child/background
-    /// work to settle.
+    /// An automatic post-turn review is waiting for an active review or
+    /// child/background work to settle.
     PendingPostTurn,
     /// A Review now request is waiting for the session to become quiescent.
     PendingManual,
@@ -278,7 +280,7 @@ pub enum ManualReviewStatus {
     AlreadyQueued,
     /// A review already owns the active slot; nothing was queued.
     AlreadyRunning,
-    /// The reviewer is off for this session.
+    /// The reviewer is unavailable or not bound to a session.
     Disabled,
 }
 
@@ -306,7 +308,7 @@ pub enum RetryReviewStatus {
     StateAdvanced,
     /// The source is not a retryable failed attempt.
     NotRetryable,
-    /// The reviewer is off for this session.
+    /// The reviewer is unavailable or not bound to a session.
     Disabled,
     /// The source run does not exist.
     NotFound,
@@ -327,7 +329,7 @@ pub enum FixInNewTurnOutcome {
     Started,
     /// The session is not quiescent or a review is running; retry later.
     Busy,
-    /// The reviewer is off for this session.
+    /// The reviewer is unavailable or not bound to a session.
     Disabled,
     /// None of the selected findings is open with an unused continuation.
     NoEligibleFindings,
@@ -381,6 +383,7 @@ pub struct ReviewLifecycle {
     pending: Option<PendingReview>,
     pending_retry_source: Option<String>,
     active: Option<u64>,
+    active_trigger: Option<ReviewTrigger>,
     active_retry_source: Option<String>,
     pending_auto: Option<AutoPlan>,
     next_attempt: u64,
@@ -411,6 +414,7 @@ impl ReviewLifecycle {
             pending: None,
             pending_retry_source: None,
             active: None,
+            active_trigger: None,
             active_retry_source: None,
             pending_auto: None,
             next_attempt: 0,
@@ -418,13 +422,6 @@ impl ReviewLifecycle {
         let now = now_ms();
         if state.runs.iter().any(|run| run.status.is_running()) {
             lifecycle.store.interrupt_running_runs(now)?;
-        }
-        let has_pending_delivery = state
-            .findings
-            .iter()
-            .any(|finding| finding.delivery.status == ReviewDeliveryStatus::Pending);
-        if !config.enabled && has_pending_delivery {
-            lifecycle.store.cancel_pending_deliveries(now)?;
         }
         Ok(lifecycle)
     }
@@ -453,7 +450,7 @@ impl ReviewLifecycle {
         self.current_turn_id = Some(turn_id.to_string());
     }
 
-    /// Whether the reviewer is enabled for this session.
+    /// Whether automatic post-turn review is enabled for this session.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
@@ -465,12 +462,10 @@ impl ReviewLifecycle {
         self.auto_continue
     }
 
-    /// The scheduler state for the status panel.
+    /// The scheduler state for the status panel. Auto review being off does
+    /// not make the scheduler disabled: manual review and Fix remain available.
     #[must_use]
     pub const fn state(&self) -> ReviewLifecycleState {
-        if !self.enabled {
-            return ReviewLifecycleState::Disabled;
-        }
         if self.active.is_some() {
             // A queued retry stays visible while another attempt is running:
             // the panel needs to offer cancelling the parked retry, and the
@@ -540,20 +535,19 @@ impl ReviewLifecycle {
                 .events
                 .push(ReviewLifecycleEvent::AutoContinuationCancelled { reason });
         }
-        if self.enabled {
-            let next = self.source_seq.saturating_add(1);
-            let now = now_ms();
-            let was_active = self.active.is_some();
-            let advanced = self.store.advance_generation(self.generation, next, now)?;
-            self.source_seq = next;
-            if advanced {
-                self.active = None;
-                self.active_retry_source = None;
-                if was_active {
-                    effect
-                        .actions
-                        .push(ReviewLifecycleAction::CancelActiveReview);
-                }
+        let next = self.source_seq.saturating_add(1);
+        let now = now_ms();
+        let was_active = self.active.is_some();
+        let advanced = self.store.advance_generation(self.generation, next, now)?;
+        self.source_seq = next;
+        if advanced {
+            self.active = None;
+            self.active_trigger = None;
+            self.active_retry_source = None;
+            if was_active {
+                effect
+                    .actions
+                    .push(ReviewLifecycleAction::CancelActiveReview);
             }
         }
         if kind == ReviewTurnKind::User {
@@ -565,10 +559,12 @@ impl ReviewLifecycle {
 
     /// Report a settled primary turn.
     ///
-    /// A routine turn never starts a review. A substantive turn starts exactly
-    /// one when the session is quiescent; child or background work parks one
-    /// pending post-turn request until [`Self::on_quiescent`]. Queued input
-    /// supersedes it and a new user turn clears it.
+    /// A routine turn never starts an automatic review. When automatic review
+    /// is on, a substantive turn starts exactly one when the session is
+    /// quiescent; child or background work parks one pending post-turn request
+    /// until [`Self::on_quiescent`]. Queued input supersedes it and a new user
+    /// turn clears it. A pending manual Review or Retry starts regardless of
+    /// the automatic-review switch.
     #[must_use]
     pub fn on_turn_settled(
         &mut self,
@@ -576,18 +572,16 @@ impl ReviewLifecycle {
         observation: &ReviewObservation,
     ) -> ReviewLifecycleEffect {
         let mut effect = self.effect();
-        if !self.enabled {
-            if self
+        if !self.enabled
+            && self
                 .pending
                 .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
-            {
-                self.pending = None;
-            }
-            effect.state = self.state();
-            return effect;
+        {
+            self.pending = None;
         }
         if self.active.is_some() {
-            if work.is_substantive()
+            if self.enabled
+                && work.is_substantive()
                 && !observation.active_turn
                 && !observation.queued_user_input
                 && self.pending.is_none()
@@ -609,7 +603,11 @@ impl ReviewLifecycle {
             effect.state = self.state();
             return effect;
         }
-        if work.is_substantive() && !observation.active_turn && !observation.queued_user_input {
+        if self.enabled
+            && work.is_substantive()
+            && !observation.active_turn
+            && !observation.queued_user_input
+        {
             if observation.work_holds() {
                 self.pending = Some(PendingReview {
                     kind: PendingKind::PostTurn,
@@ -636,15 +634,12 @@ impl ReviewLifecycle {
     #[must_use]
     pub fn on_quiescent(&mut self, observation: &ReviewObservation) -> ReviewLifecycleEffect {
         let mut effect = self.effect();
-        if !self.enabled {
-            if self
+        if !self.enabled
+            && self
                 .pending
                 .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
-            {
-                self.pending = None;
-            }
-            effect.state = self.state();
-            return effect;
+        {
+            self.pending = None;
         }
         if self.active.is_none() && observation.is_quiescent() && self.pending.is_some() {
             self.start_pending_review(&mut effect);
@@ -661,13 +656,6 @@ impl ReviewLifecycle {
     #[must_use]
     pub fn manual_review_now(&mut self, observation: &ReviewObservation) -> ManualReviewResult {
         let mut effect = self.effect();
-        if !self.enabled {
-            return ManualReviewResult {
-                status: ManualReviewStatus::Disabled,
-                request: None,
-                events: Vec::new(),
-            };
-        }
         if self.active.is_some() {
             return ManualReviewResult {
                 status: ManualReviewStatus::AlreadyRunning,
@@ -737,13 +725,6 @@ impl ReviewLifecycle {
         current_fingerprint: &str,
     ) -> Result<RetryReviewResult, ReviewStoreError> {
         let mut effect = self.effect();
-        if !self.enabled {
-            return Ok(RetryReviewResult {
-                status: RetryReviewStatus::Disabled,
-                request: None,
-                events: Vec::new(),
-            });
-        }
         let state = self.store.load()?;
         let Some(source) = state.runs.iter().find(|run| run.run_id == source_run_id) else {
             return Ok(RetryReviewResult {
@@ -885,6 +866,7 @@ impl ReviewLifecycle {
             return Ok(effect);
         }
         self.active = None;
+        self.active_trigger = None;
         self.active_retry_source = None;
         self.pending_auto = None;
         let pending = state
@@ -900,8 +882,7 @@ impl ReviewLifecycle {
                 .events
                 .push(ReviewLifecycleEvent::DeliveryPending { count: pending });
         }
-        if self.enabled
-            && self.auto_continue
+        if self.auto_continue
             && self.pending.is_none()
             && report.outcome.status == ReviewRunStatus::Findings
             && observation.auto_quiescent()
@@ -921,7 +902,7 @@ impl ReviewLifecycle {
                 self.pending_auto = Some(AutoPlan { finding_ids });
             }
         }
-        if self.pending.is_some() && self.enabled && observation.is_quiescent() {
+        if self.pending.is_some() && observation.is_quiescent() {
             self.start_pending_review(&mut effect);
         }
         effect.state = self.state();
@@ -964,13 +945,15 @@ impl ReviewLifecycle {
             effect.state = self.state();
             return Ok(effect);
         }
+        let active_trigger = self.active_trigger.take();
         self.active_retry_source = None;
         if let Err(error) = self.store.interrupt_running_runs(now_ms()) {
             self.active = Some(active);
+            self.active_trigger = active_trigger;
             return Err(error);
         }
         self.pending_auto = None;
-        if self.pending.is_some() && self.enabled && observation.is_quiescent() {
+        if self.pending.is_some() && observation.is_quiescent() {
             self.start_pending_review(&mut effect);
         }
         effect.state = self.state();
@@ -999,7 +982,7 @@ impl ReviewLifecycle {
         let Some(plan) = self.pending_auto.take() else {
             return Ok(None);
         };
-        if !self.enabled || !self.auto_continue || self.active.is_some() || self.pending.is_some() {
+        if !self.auto_continue || self.active.is_some() || self.pending.is_some() {
             return Ok(None);
         }
         if !observation.auto_quiescent() {
@@ -1039,13 +1022,6 @@ impl ReviewLifecycle {
         finding_ids: &[String],
         observation: &ReviewObservation,
     ) -> Result<FixInNewTurnResult, ReviewStoreError> {
-        if !self.enabled {
-            return Ok(FixInNewTurnResult {
-                outcome: FixInNewTurnOutcome::Disabled,
-                turn: None,
-                skipped: Vec::new(),
-            });
-        }
         if self.active.is_some() || !observation.is_quiescent() {
             return Ok(FixInNewTurnResult {
                 outcome: FixInNewTurnOutcome::Busy,
@@ -1101,12 +1077,13 @@ impl ReviewLifecycle {
         })
     }
 
-    /// Turn the reviewer on or off.
+    /// Turn automatic review on or off for this session.
     ///
-    /// Disabling clears pending review/auto requests, cancels the active run
-    /// and any pending advice, and keeps open findings for a later re-enable.
-    /// Enabling re-arms advice that was cancelled or expired, not advice that
-    /// was already delivered or is fingerprint-stale.
+    /// Disabling drops a parked post-turn review. It cancels an in-flight
+    /// automatic review, but does not cancel a manual review, manual Fix
+    /// request, armed auto-continue, or pending advice: those are explicit or
+    /// already in flight. Enabling re-arms advice that was cancelled or
+    /// expired, not advice that was already delivered or is fingerprint-stale.
     ///
     /// # Errors
     ///
@@ -1135,36 +1112,23 @@ impl ReviewLifecycle {
             });
             return Ok(effect);
         }
-        let had_active = self.active.is_some();
-        let auto_cancelled = self.pending_auto.is_some();
-        let now = now_ms();
-        if had_active {
-            self.store.cancel_running_runs(now, "reviewer disabled")?;
-        }
-        let cancelled = self.store.cancel_pending_deliveries(now)?;
-        self.enabled = false;
-        self.pending = None;
-        self.pending_retry_source = None;
-        self.pending_auto = None;
-        self.active = None;
-        self.active_retry_source = None;
-        if had_active {
+        let cancel_auto_active = self.active_trigger == Some(ReviewTrigger::PostTurn);
+        if cancel_auto_active {
+            self.store
+                .cancel_running_runs(now_ms(), "automatic review disabled")?;
+            self.active = None;
+            self.active_trigger = None;
+            self.active_retry_source = None;
             effect
                 .actions
                 .push(ReviewLifecycleAction::CancelActiveReview);
         }
-        if cancelled > 0 {
-            effect.events.push(ReviewLifecycleEvent::DeliveryCancelled {
-                reason: ReviewCancellationReason::ReviewerDisabled,
-                count: cancelled,
-            });
-        }
-        if auto_cancelled {
-            effect
-                .events
-                .push(ReviewLifecycleEvent::AutoContinuationCancelled {
-                    reason: ReviewCancellationReason::ReviewerDisabled,
-                });
+        self.enabled = false;
+        if self
+            .pending
+            .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+        {
+            self.pending = None;
         }
         effect.state = self.state();
         effect.events.push(ReviewLifecycleEvent::StateChanged {
@@ -1216,6 +1180,7 @@ impl ReviewLifecycle {
         self.generation = generation;
         if was_active {
             self.active = None;
+            self.active_trigger = None;
             self.active_retry_source = None;
             effect
                 .actions
@@ -1357,7 +1322,9 @@ impl ReviewLifecycle {
         }))
     }
 
-    /// Start a review only when the active slot is free and the reviewer is on.
+    /// Start a review only when the active slot is free. Callers separately
+    /// gate automatic triggers; manual Review and Fix do not depend on the
+    /// auto-review switch.
     fn start_review(
         &mut self,
         trigger: ReviewTrigger,
@@ -1365,14 +1332,15 @@ impl ReviewLifecycle {
         source_turn_id: Option<String>,
         effect: &mut ReviewLifecycleEffect,
     ) {
-        if self.active.is_some() || !self.enabled {
+        if self.active.is_some() {
             return;
         }
         self.start_review_request(trigger, retry_of_run_id, source_turn_id, effect);
     }
 
     /// Start one review and return the request the caller must run. The caller
-    /// checks that the reviewer is enabled and no review is active.
+    /// checks that the reviewer is configured and available and no review is
+    /// active.
     fn start_review_request(
         &mut self,
         trigger: ReviewTrigger,
@@ -1394,6 +1362,7 @@ impl ReviewLifecycle {
             retry_of_run_id,
         };
         self.active = Some(attempt);
+        self.active_trigger = Some(trigger);
         self.active_retry_source = request.retry_of_run_id.clone();
         let generation = request.generation;
         let source_seq = request.source_seq;
@@ -1412,7 +1381,14 @@ impl ReviewLifecycle {
     }
 
     fn start_pending_review(&mut self, effect: &mut ReviewLifecycleEffect) {
-        if self.active.is_some() || !self.enabled {
+        if self.active.is_some() {
+            return;
+        }
+        if !self.enabled
+            && self
+                .pending
+                .is_some_and(|pending| pending.kind == PendingKind::PostTurn)
+        {
             return;
         }
         let Some(pending) = self.pending.take() else {

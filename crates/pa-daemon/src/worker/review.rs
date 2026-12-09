@@ -479,7 +479,8 @@ impl TurnRunner {
     }
 
     /// The workspace fingerprint for this turn, or an empty string when the
-    /// reviewer is off (delivery and diff checks are then skipped).
+    /// reviewer is unavailable, unbound, or has no model (delivery and diff
+    /// checks are then skipped). Automatic review being off does not skip it.
     pub(crate) async fn review_fingerprint(&self) -> String {
         if !self.review.wants_fingerprint() {
             return String::new();
@@ -632,6 +633,7 @@ fn spawn_review(
             timeout_seconds: plan.timeout_seconds,
             max_output_tokens: plan.max_output_tokens,
             format_retries: plan.format_retries,
+            output_language: plan.output_language,
             cancel: Some(plan.cancel.clone()),
         })
         .run(ReviewRunInput {

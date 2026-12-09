@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 use serde::Deserialize;
 use serde_json::Value;
 
+use pa_types::daemon::ReviewOutputLanguage;
 use pa_types::session::AgentMessage;
 
 use super::evidence::{truncate_chars, truncate_chars_tail};
@@ -79,7 +80,29 @@ pub(crate) struct PromptEvidence {
     pub timeline: String,
     pub status: String,
     pub diff: String,
+    pub output_language: ReviewOutputLanguage,
     pub missing: Vec<String>,
+}
+
+/// The per-run human-language instruction. Protocol tokens, finding keys,
+/// paths, code, and quoted evidence never follow this setting.
+fn output_language_notice(language: ReviewOutputLanguage) -> String {
+    let target = match language {
+        ReviewOutputLanguage::Auto => {
+            "the language of the most recent human user message in \
+             <session_timeline> (not agent or tool text); if that message is mixed or unclear, \
+             use English"
+        }
+        ReviewOutputLanguage::English => "English",
+        ReviewOutputLanguage::SimplifiedChinese => "Simplified Chinese",
+    };
+    format!(
+        "Write the human-readable values of the top-level summary, each finding's \
+         summary and details, and missingEvidence in {target}. Keep JSON keys, \
+         action/verdict/severity values, finding key slugs, paths, line numbers, \
+         and quoted evidence unchanged; do not translate code or quoted text. \
+         Keep finding keys stable ASCII kebab-case across languages."
+    )
 }
 
 /// Build the initial user message from the bounded evidence pack.
@@ -102,6 +125,7 @@ pub(crate) fn build_initial_user_prompt(evidence: &PromptEvidence) -> String {
     let timeline = section_or_none(&evidence.timeline);
     let status = section_or_none(&evidence.status);
     let diff = section_or_none(&evidence.diff);
+    let language = output_language_notice(evidence.output_language);
     format!(
         "Review the evidence below for the session's latest turn.\n\n\
          <review_metadata>\n\
@@ -110,6 +134,7 @@ pub(crate) fn build_initial_user_prompt(evidence: &PromptEvidence) -> String {
          sourceSeq: {source_seq}\n\
          workspaceFingerprint: {fingerprint}\n\
          </review_metadata>\n\n\
+         <review_output_language>\n{language}\n</review_output_language>\n\n\
          <project_docs>\n{docs}\n</project_docs>\n\n\
          <open_findings>\n{open_findings}\n</open_findings>\n\n\
          <session_timeline>\n{timeline}\n</session_timeline>\n\n\

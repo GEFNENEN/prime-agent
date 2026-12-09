@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use pa_core::platform::LockDir;
 use pa_types::ai::thinking_levels::thinking_level_from_str;
 use pa_types::ai::ModelThinkingLevel;
-use pa_types::daemon::DaemonReviewModel;
+use pa_types::daemon::{DaemonReviewModel, ReviewOutputLanguage};
 use serde::{Deserialize, Serialize};
 
 use super::limits::{
@@ -51,9 +51,9 @@ pub enum ReviewEnableOverride {
     /// Follow the connection's `defaultEnabled`.
     #[default]
     Inherit,
-    /// Explicitly enabled.
+    /// Explicitly enable automatic review.
     On,
-    /// Explicitly disabled.
+    /// Explicitly disable automatic review; manual Review remains available.
     Off,
 }
 
@@ -105,6 +105,12 @@ pub struct ConnectionReviewSettings {
     /// Automatic format-repair attempts after a malformed reply; 0 disables.
     #[serde(default = "default_format_retries")]
     pub format_retries: u64,
+    /// Language for human-readable review prose; protocol tokens, keys, and
+    /// evidence stay unchanged.
+    #[serde(default)]
+    pub output_language: ReviewOutputLanguage,
+    /// Whether new sessions start with automatic post-turn review. Manual
+    /// Review does not depend on this switch.
     pub default_enabled: bool,
     #[serde(default)]
     pub updated_at: i64,
@@ -118,6 +124,7 @@ impl Default for ConnectionReviewSettings {
             timeout_seconds: REVIEW_DEFAULT_TIMEOUT_SECONDS,
             max_output_tokens: REVIEW_DEFAULT_OUTPUT_TOKENS,
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
+            output_language: ReviewOutputLanguage::Auto,
             default_enabled: false,
             updated_at: 0,
         }
@@ -135,6 +142,7 @@ impl ConnectionReviewSettings {
             timeout_seconds: self.timeout_seconds,
             max_output_tokens: self.max_output_tokens,
             format_retries: self.format_retries,
+            output_language: self.output_language,
             default_enabled: self.default_enabled,
             configured: self.model.is_some(),
             updated_at: self.updated_at,
@@ -150,6 +158,7 @@ pub struct ReviewSettingsView {
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
     pub format_retries: u64,
+    pub output_language: ReviewOutputLanguage,
     pub default_enabled: bool,
     pub configured: bool,
     pub updated_at: i64,
@@ -164,6 +173,7 @@ pub struct ReviewSettingsUpdate {
     pub timeout_seconds: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub format_retries: Option<u64>,
+    pub output_language: Option<ReviewOutputLanguage>,
     pub default_enabled: Option<bool>,
 }
 
@@ -172,6 +182,8 @@ pub struct ReviewSettingsUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct SessionReviewSettings {
     pub schema_version: u32,
+    /// Automatic review override; manual Review is always available when the
+    /// reviewer is configured.
     pub enabled: ReviewEnableOverride,
     pub auto_continue: bool,
     #[serde(default)]
@@ -279,6 +291,9 @@ pub fn update_connection_settings(
     }
     if let Some(format_retries) = update.format_retries {
         settings.format_retries = validate_format_retries(format_retries)?;
+    }
+    if let Some(output_language) = update.output_language {
+        settings.output_language = output_language;
     }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;

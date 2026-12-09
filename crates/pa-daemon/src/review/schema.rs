@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use pa_types::ai::Usage;
+use pa_types::daemon::ReviewOutputLanguage;
 
 /// The only schema version this build reads and writes.
 ///
@@ -404,6 +405,9 @@ pub struct ReviewSettingsSnapshot {
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
     pub format_retries: u64,
+    /// Human-readable review prose language used by this attempt.
+    #[serde(default)]
+    pub output_language: ReviewOutputLanguage,
 }
 
 /// One summary of what the run did to the findings ledger.

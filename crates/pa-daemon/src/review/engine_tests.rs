@@ -195,6 +195,7 @@ fn timeout_is_clamped_to_the_supported_range() {
         timeout_seconds: 1,
         max_output_tokens: 8_192,
         format_retries: 1,
+        output_language: Default::default(),
         cancel: None,
     };
     assert_eq!(config.timeout(), Duration::from_secs(60));
@@ -222,6 +223,7 @@ async fn invalid_model_records_an_unavailable_run() {
         timeout_seconds: 120,
         max_output_tokens: 8_192,
         format_retries: 1,
+        output_language: Default::default(),
         cancel: None,
     };
     let report = ReviewEngine::new(config)

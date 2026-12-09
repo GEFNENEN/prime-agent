@@ -668,6 +668,7 @@ impl Supervisor {
                 timeout_seconds,
                 max_output_tokens,
                 format_retries,
+                output_language,
                 default_enabled,
                 ..
             } => {
@@ -686,6 +687,7 @@ impl Supervisor {
                             timeout_seconds: *timeout_seconds,
                             max_output_tokens: *max_output_tokens,
                             format_retries: *format_retries,
+                            output_language: *output_language,
                             default_enabled: *default_enabled,
                         };
                         match crate::review::update_connection_settings(

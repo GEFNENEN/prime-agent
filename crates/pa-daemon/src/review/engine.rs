@@ -23,6 +23,7 @@ use pa_types::ai::{
     AssistantContentBlock, AssistantMessage, Context, Message, Model, ModelThinkingLevel,
     StopReason, Usage, UserContent, UserMessage,
 };
+use pa_types::daemon::ReviewOutputLanguage;
 use pa_types::session::AgentMessage;
 
 use super::evidence::{
@@ -68,6 +69,7 @@ pub struct ReviewEngineConfig {
     pub timeout_seconds: u64,
     pub max_output_tokens: u64,
     pub format_retries: u64,
+    pub output_language: ReviewOutputLanguage,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -246,6 +248,7 @@ impl ReviewEngine {
             diff: snapshot
                 .as_ref()
                 .map_or_else(String::new, |snapshot| render_diff(&snapshot.diff)),
+            output_language: self.config.output_language,
             missing: clean_missing(missing.clone()),
         });
         let mut input_chars = prompt.chars().count();
