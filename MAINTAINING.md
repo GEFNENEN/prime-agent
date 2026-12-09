@@ -80,7 +80,7 @@ git fetch upstream --tags --prune
    rg -n "stop_hook|set_stop_hook" crates/pa-core/src/session_engine/engine.rs
    rg -n "stalled_run_notice" crates/pa-daemon/src/agent_engine
    rg -n "clean_kernel_state" crates/pa-cli/src
-   rg -n "resolve_theme" crates/pa-tui/src
+   rg -n "prepend_system_prompt" crates/pa-core/src/session_engine/engine.rs
    ```
    并确认无冲突标记：`rg -n "^(<<<<<<<|=======|>>>>>>>)" crates`
 7. **构建**：`cargo check -p pa-core` → `cargo build --release`。
