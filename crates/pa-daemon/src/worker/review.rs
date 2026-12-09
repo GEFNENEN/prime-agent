@@ -112,29 +112,51 @@ impl Worker {
     /// replacement. A session with no durable artifact directory stays
     /// unbound (review is unavailable rather than writing somewhere else).
     pub(crate) fn bind_review(&self) {
-        let binding = {
-            let core = self
+        let (binding, latest_turn_id) = {
+            let mut core = self
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(store) = core.store.as_ref() else {
+            let cwd = core.cwd.clone();
+            let Some(store) = core.store.as_mut() else {
                 return;
             };
             if store.path.as_os_str().is_empty() {
                 return;
             }
+            let latest_turn_id = store
+                .session_messages(
+                    -32,
+                    32,
+                    |role| matches!(role, "user" | "assistant" | "custom"),
+                    &std::collections::HashSet::new(),
+                )
+                .and_then(|page| {
+                    page.rows.iter().rev().find_map(|(_, _, message)| {
+                        message
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                });
             let Some(artifact_dir) =
                 crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
             else {
                 return;
             };
-            crate::review::ReviewBinding {
-                cwd: std::path::PathBuf::from(&core.cwd),
-                artifact_dir,
-                session_id: store.session_id().to_string(),
-            }
+            (
+                crate::review::ReviewBinding {
+                    cwd: std::path::PathBuf::from(&cwd),
+                    artifact_dir,
+                    session_id: store.session_id().to_string(),
+                },
+                latest_turn_id,
+            )
         };
         self.review.bind(&binding);
+        if let Some(turn_id) = latest_turn_id {
+            self.review.set_current_turn_id(&turn_id);
+        }
     }
 
     /// The probes the lifecycle reads: turn, queue, children, shells, and the
@@ -616,6 +638,7 @@ fn spawn_review(
             trigger: plan.trigger,
             generation: plan.generation,
             source_seq: plan.source_seq,
+            source_turn_id: plan.source_turn_id,
             timeline,
         })
         .await;

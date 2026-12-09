@@ -30,6 +30,8 @@ pub struct BeginReviewRun {
     pub retry_of_run_id: Option<String>,
     pub generation: u64,
     pub source_seq: u64,
+    /// The transcript turn this attempt reviewed, when known.
+    pub source_turn_id: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     /// The connection settings captured for this attempt.
@@ -95,6 +97,7 @@ pub fn begin_run(
     }
     let run_id = format!("r_{}", uuid::Uuid::new_v4());
     let retry_of_run_id = request.retry_of_run_id;
+    let mut source_turn_id = request.source_turn_id;
     if request.trigger == ReviewTrigger::Retry && retry_of_run_id.is_none() {
         return Err(ReviewStoreError::InvalidRunStatus(
             "a retry run must name the source attempt".to_string(),
@@ -130,6 +133,7 @@ pub fn begin_run(
                 .clone()
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| source.run_id.clone());
+            source_turn_id = source.source_turn_id.clone();
             (Some(chain_id), source.attempt_number.saturating_add(1))
         }
         None => (Some(run_id.clone()), 1),
@@ -149,6 +153,7 @@ pub fn begin_run(
         failure_code: None,
         generation: request.generation,
         source_seq: request.source_seq,
+        source_turn_id,
         started_at: request.now_ms,
         finished_at: None,
         started_revision: revision,

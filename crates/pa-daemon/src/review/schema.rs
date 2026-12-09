@@ -462,6 +462,10 @@ pub struct ReviewRun {
     pub generation: u64,
     /// The transcript source sequence this run started under.
     pub source_seq: u64,
+    /// The transcript turn this run reviewed, when the worker knew it.
+    /// The client matches this to the turn card it scans.
+    #[serde(default)]
+    pub source_turn_id: Option<String>,
     pub started_at: i64,
     #[serde(default)]
     pub finished_at: Option<i64>,

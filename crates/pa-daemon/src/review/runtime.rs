@@ -56,6 +56,8 @@ pub struct ReviewRunPlan {
     pub trigger: ReviewTrigger,
     pub generation: u64,
     pub source_seq: u64,
+    /// The transcript turn this attempt reviews, when the worker knew it.
+    pub source_turn_id: Option<String>,
     pub binding: ReviewBinding,
     pub model: Option<ReviewModelSetting>,
     pub retry_of_run_id: Option<String>,
@@ -197,6 +199,15 @@ impl ReviewRuntime {
         self.publish(vec![payload]);
     }
 
+    /// Remember the latest transcript turn for a manual review that starts
+    /// after a session rebind, when no new turn boundary has run yet.
+    pub fn set_current_turn_id(&self, turn_id: &str) {
+        let mut state = lock(&self.state);
+        if let Some(lifecycle) = state.lifecycle.as_mut() {
+            lifecycle.set_current_turn_id(turn_id);
+        }
+    }
+
     /// Whether the reviewer is bound, available, and enabled. The worker skips
     /// the workspace fingerprint probe otherwise.
     #[must_use]
@@ -216,7 +227,7 @@ impl ReviewRuntime {
     }
 
     /// Report a turn boundary and apply the resulting effects.
-    pub fn turn_started(&self, kind: ReviewTurnKind, workspace_fingerprint: &str) {
+    pub fn turn_started(&self, kind: ReviewTurnKind, workspace_fingerprint: &str, turn_id: &str) {
         let payloads = {
             let mut state = lock(&self.state);
             let mut payloads: Vec<ReviewEffectPayload> = Vec::new();
@@ -224,6 +235,9 @@ impl ReviewRuntime {
                 payloads.push(Self::payload_for(&state, &effect));
             }
             if state.unavailable.is_none() {
+                if let Some(lifecycle) = state.lifecycle.as_mut() {
+                    lifecycle.set_current_turn_id(turn_id);
+                }
                 let outcome = state
                     .lifecycle
                     .as_mut()
@@ -770,6 +784,7 @@ impl ReviewRuntime {
             trigger: request.trigger,
             generation: request.generation,
             source_seq: request.source_seq,
+            source_turn_id: request.source_turn_id.clone(),
             binding,
             model: state.connection.model.clone(),
             retry_of_run_id: request.retry_of_run_id.clone(),

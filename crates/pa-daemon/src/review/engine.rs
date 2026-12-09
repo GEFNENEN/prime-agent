@@ -88,6 +88,8 @@ pub struct ReviewRunInput {
     pub trigger: ReviewTrigger,
     pub generation: u64,
     pub source_seq: u64,
+    /// The transcript turn this run reviews, when the worker knew it.
+    pub source_turn_id: Option<String>,
     pub timeline: Vec<AgentMessage>,
 }
 
@@ -145,6 +147,7 @@ impl ReviewEngine {
             retry_of_run_id: self.config.retry_of_run_id.clone(),
             generation: input.generation,
             source_seq: input.source_seq,
+            source_turn_id: input.source_turn_id.clone(),
             provider: Some(self.config.model.provider.clone()),
             model: Some(self.config.model.model.clone()),
             settings: Some(self.config.settings.clone()),

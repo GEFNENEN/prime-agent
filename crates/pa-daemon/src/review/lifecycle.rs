@@ -138,6 +138,8 @@ pub struct ReviewStartRequest {
     pub trigger: ReviewTrigger,
     pub generation: u64,
     pub source_seq: u64,
+    /// The transcript turn this request reviews, when known.
+    pub source_turn_id: Option<String>,
     /// In-memory attempt token. The caller passes it back to
     /// [`ReviewLifecycle::on_review_error`] so a late error from a replaced
     /// attempt cannot clear the run that replaced it.
@@ -373,6 +375,9 @@ pub struct ReviewLifecycle {
     auto_continue: bool,
     generation: u64,
     source_seq: u64,
+    /// The transcript turn currently being run; reviews started after it
+    /// settles bind to this id so the client can scan that turn card.
+    current_turn_id: Option<String>,
     pending: Option<PendingReview>,
     pending_retry_source: Option<String>,
     active: Option<u64>,
@@ -402,6 +407,7 @@ impl ReviewLifecycle {
             auto_continue: config.auto_continue,
             generation: state.generation,
             source_seq: state.source_seq,
+            current_turn_id: None,
             pending: None,
             pending_retry_source: None,
             active: None,
@@ -439,6 +445,12 @@ impl ReviewLifecycle {
     #[must_use]
     pub const fn source_seq(&self) -> u64 {
         self.source_seq
+    }
+
+    /// Record the transcript turn whose boundary just started. The worker
+    /// generates one id per run and stamps it on the turn's rows.
+    pub fn set_current_turn_id(&mut self, turn_id: &str) {
+        self.current_turn_id = Some(turn_id.to_string());
     }
 
     /// Whether the reviewer is enabled for this session.
@@ -603,7 +615,8 @@ impl ReviewLifecycle {
                     kind: PendingKind::PostTurn,
                 });
             } else {
-                self.start_review(ReviewTrigger::PostTurn, None, &mut effect);
+                let source_turn_id = self.current_turn_id.clone();
+                self.start_review(ReviewTrigger::PostTurn, None, source_turn_id, &mut effect);
             }
         }
         if self
@@ -679,7 +692,13 @@ impl ReviewLifecycle {
         });
         let request = if observation.is_quiescent() {
             self.pending = None;
-            Some(self.start_review_request(ReviewTrigger::Manual, None, &mut effect))
+            let source_turn_id = self.current_turn_id.clone();
+            Some(self.start_review_request(
+                ReviewTrigger::Manual,
+                None,
+                source_turn_id,
+                &mut effect,
+            ))
         } else {
             None
         };
@@ -790,6 +809,7 @@ impl ReviewLifecycle {
             let request = self.start_review_request(
                 ReviewTrigger::Retry,
                 Some(source_run_id.to_string()),
+                source.source_turn_id.clone(),
                 &mut effect,
             );
             return Ok(RetryReviewResult {
@@ -1342,12 +1362,13 @@ impl ReviewLifecycle {
         &mut self,
         trigger: ReviewTrigger,
         retry_of_run_id: Option<String>,
+        source_turn_id: Option<String>,
         effect: &mut ReviewLifecycleEffect,
     ) {
         if self.active.is_some() || !self.enabled {
             return;
         }
-        self.start_review_request(trigger, retry_of_run_id, effect);
+        self.start_review_request(trigger, retry_of_run_id, source_turn_id, effect);
     }
 
     /// Start one review and return the request the caller must run. The caller
@@ -1356,6 +1377,7 @@ impl ReviewLifecycle {
         &mut self,
         trigger: ReviewTrigger,
         retry_of_run_id: Option<String>,
+        source_turn_id: Option<String>,
         effect: &mut ReviewLifecycleEffect,
     ) -> ReviewStartRequest {
         self.pending = None;
@@ -1367,6 +1389,7 @@ impl ReviewLifecycle {
             trigger,
             generation: self.generation,
             source_seq: self.source_seq,
+            source_turn_id,
             attempt,
             retry_of_run_id,
         };
@@ -1407,7 +1430,23 @@ impl ReviewLifecycle {
             PendingKind::Retry if retry_source.is_some() => ReviewTrigger::Retry,
             PendingKind::Retry => ReviewTrigger::Manual,
         };
-        self.start_review(trigger, retry_source, effect);
+        let source_turn_id = if trigger == ReviewTrigger::Retry {
+            retry_source
+                .as_deref()
+                .and_then(|source| self.retry_source_turn_id(source))
+        } else {
+            self.current_turn_id.clone()
+        };
+        self.start_review(trigger, retry_source, source_turn_id, effect);
+    }
+
+    fn retry_source_turn_id(&self, source_run_id: &str) -> Option<String> {
+        let state = self.store.load().ok()?;
+        state
+            .runs
+            .iter()
+            .find(|run| run.run_id == source_run_id)
+            .and_then(|run| run.source_turn_id.clone())
     }
 
     fn retry_source_current(&self, source_run_id: &str) -> bool {

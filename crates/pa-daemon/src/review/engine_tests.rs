@@ -229,6 +229,7 @@ async fn invalid_model_records_an_unavailable_run() {
             trigger: ReviewTrigger::Manual,
             generation: 0,
             source_seq: 0,
+            source_turn_id: None,
             timeline: Vec::new(),
         })
         .await

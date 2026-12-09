@@ -12,6 +12,21 @@ use super::{
 
 use std::sync::{Arc, Mutex};
 
+/// Stamp one run's stable turn id onto the transcript rows it emits. The
+/// field is additive wire metadata; older clients ignore it.
+fn stamp_turn_id(event: &mut EngineEvent, turn_id: &str) {
+    let message = match event {
+        EngineEvent::UserMessage(message)
+        | EngineEvent::AssistantMessage(message)
+        | EngineEvent::ToolResultMessage(message)
+        | EngineEvent::CustomMessage(message) => message,
+        _ => return,
+    };
+    if let Some(object) = message.as_object_mut() {
+        object.insert("turnId".to_string(), Value::String(turn_id.to_string()));
+    }
+}
+
 pub(super) struct TurnRunner {
     pub(crate) core: Arc<Mutex<SessionCore>>,
     pub(super) input_pauses: crate::session_input_pause::InputPauseTable,
@@ -459,6 +474,10 @@ impl TurnRunner {
         let Some((first, batched)) = items.split_first() else {
             return;
         };
+        // One stable id per run. It is stamped on the turn's transcript rows
+        // and on the review run that later audits it, so the client can match
+        // the reviewing scan to exactly one turn card.
+        let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
         self.emit_turn_event(json!({ "type": "turn_start" }));
@@ -473,7 +492,7 @@ impl TurnRunner {
         let review_tool_baseline = self.core.lock().unwrap().tool_use_count;
         let review_start_fingerprint = self.review_fingerprint().await;
         self.review
-            .turn_started(review_kind, &review_start_fingerprint);
+            .turn_started(review_kind, &review_start_fingerprint, &turn_id);
         let review_answer_chars = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let review_answer_seen = Arc::clone(&review_answer_chars);
 
@@ -651,6 +670,7 @@ impl TurnRunner {
                         | EngineEvent::Done(_)
                         | EngineEvent::DoneAborted
                 );
+                stamp_turn_id(&mut event, &turn_id);
                 let mut core = core.lock().unwrap();
                 // The run's TRUE end — an `agent_end` with no queued work
                 // taking the next turn — keys both the note clear here and
@@ -826,6 +846,7 @@ impl TurnRunner {
                                     "content": message.get("content").cloned().unwrap_or(Value::Null),
                                     "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
                                     "details": message.get("details").cloned().unwrap_or(Value::Null),
+                                    "turnId": message.get("turnId").cloned().unwrap_or(Value::Null),
                                 }),
                             );
                         }
