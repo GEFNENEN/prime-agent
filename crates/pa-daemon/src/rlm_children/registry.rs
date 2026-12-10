@@ -28,6 +28,12 @@ impl SupervisorChildSessionsInner {
     /// Record a delete receipt's tombstone: keyed by child id, so two
     /// deletes racing the same selector overwrite it instead of stacking a duplicate.
     pub(super) fn remember_deleted_child(&self, record: &ChildRecord) {
+        // The hidden review child leaves no tombstone: its caller never
+        // re-deletes it, and the parent's family/export views must not
+        // learn it ever existed.
+        if record.hidden {
+            return;
+        }
         let deleted = DeletedChild {
             rlm_child_id: record.rlm_child_id.clone(),
             active_session_id: record.active_session_id.clone(),
@@ -48,6 +54,84 @@ impl SupervisorChildSessionsInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(deleted.rlm_child_id.clone(), deleted);
+    }
+
+    /// Kill one hidden review child's worker with a plain stop.
+    ///
+    /// The review child has no spawn-ledger edge, no durable session file,
+    /// and no tombstone: the delete lane (which tombstones a session file)
+    /// does not apply. The registry row is finished here, and a worker that
+    /// is already gone counts as killed.
+    pub(super) async fn kill_hidden_child(&self, child_id: &str) -> Result<()> {
+        let children = self.children.lock().await.clone();
+        for record in &children {
+            if record.lock().await.rlm_child_id != child_id {
+                continue;
+            }
+            let rename_lock = record.lock().await.rename_lock.clone();
+            let _guard = rename_lock.lock().await;
+            if !record.lock().await.hidden {
+                bail!("RLM child \"{child_id}\" is not a hidden review child");
+            }
+            if !self
+                .children
+                .lock()
+                .await
+                .iter()
+                .any(|held| Arc::ptr_eq(held, record))
+            {
+                return Ok(());
+            }
+            let already_terminated = record.lock().await.retirement.intent().is_some();
+            let (active_session_id, was_running) = {
+                let mut row = record.lock().await;
+                let was_running = row.run.is_running();
+                if was_running && row.retirement.apply(RetirementEvent::BeginDelete) {
+                    row.run.notifier().notify_waiters();
+                }
+                (row.active_session_id.clone(), was_running)
+            };
+            if !already_terminated {
+                let command = DaemonCommand::Kill {
+                    id: None,
+                    active_session_id,
+                    rest: Map::default(),
+                };
+                match self.command(&command, KILL_TIMEOUT_MS).await {
+                    Ok(_) => {
+                        record
+                            .lock()
+                            .await
+                            .retirement
+                            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
+                                was_running,
+                            }));
+                    }
+                    Err(error) if unknown_session(&error).is_some() => {
+                        record
+                            .lock()
+                            .await
+                            .retirement
+                            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
+                                was_running,
+                            }));
+                    }
+                    Err(error) => {
+                        record
+                            .lock()
+                            .await
+                            .retirement
+                            .apply(RetirementEvent::KillRefused);
+                        return Err(error)
+                            .with_context(|| format!("kill hidden review child \"{child_id}\""));
+                    }
+                }
+            }
+            self.finish_retirement(record).await;
+            return Ok(());
+        }
+        // Already retired: a second stop is a no-op.
+        Ok(())
     }
 
     /// Abort one child's live run (see
@@ -320,14 +404,17 @@ impl SupervisorChildSessionsInner {
 
     /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
     pub(super) async fn finish_retirement(&self, record: &Arc<Mutex<ChildRecord>>) {
-        let intent = {
+        let (intent, hidden) = {
             let row = record.lock().await;
             if row.retirement.finished() {
                 return;
             }
-            row.retirement
-                .intent()
-                .expect("confirmed retirement receipt")
+            (
+                row.retirement
+                    .intent()
+                    .expect("confirmed retirement receipt"),
+                row.hidden,
+            )
         };
         let deleted = matches!(intent, RetirementIntent::Delete { .. });
         let cancelled_by_delete = matches!(intent, RetirementIntent::Delete { was_running: true });
@@ -362,9 +449,10 @@ impl SupervisorChildSessionsInner {
                 .clone();
             let row = {
                 let mut row = record.lock().await;
-                if row
-                    .retirement
-                    .apply(RetirementEvent::Claim(FinishStep::RosterEmitted))
+                if !row.hidden
+                    && row
+                        .retirement
+                        .apply(RetirementEvent::Claim(FinishStep::RosterEmitted))
                 {
                     Some(if cancelled_by_delete {
                         row.snapshot_value()
@@ -426,7 +514,7 @@ impl SupervisorChildSessionsInner {
             row.run.apply(RunEvent::Funnel);
             row.retirement
                 .apply(RetirementEvent::Claim(FinishStep::Finished));
-            deleted
+            deleted && !hidden
         };
         // No await follows the completion claim: cancellation cannot strand its notifications.
         self.settle_notify.notify_waiters();
@@ -616,6 +704,7 @@ fn ledger_child_records(
             // gone with the old process), so the retire-at-settle funnel
             // never runs for it — the flag is inert here either way.
             refine_child: false,
+            hidden: false,
             retirement: Retirement::live(),
             session_file: Some(edge.child),
             last_emitted_status: None,

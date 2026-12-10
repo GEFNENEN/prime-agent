@@ -12,6 +12,7 @@
 //! integration/UAT (#61). The worker connects the scheduler's actions and
 //! probes in #57.
 
+mod child;
 mod engine;
 mod evidence;
 mod lifecycle;
@@ -30,6 +31,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod tests;
 
+pub use child::{ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus};
 pub use engine::{
     ReviewEngine, ReviewEngineConfig, ReviewEngineError, ReviewModelSelection, ReviewRunInput,
     ReviewRunReport,

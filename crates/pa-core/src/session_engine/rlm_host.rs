@@ -165,6 +165,12 @@ pub enum RlmSpawnKind {
     /// run one planning pass instead of the agent engine. The kernel
     /// surface never selects it.
     Refine,
+    /// The hidden review child: the native review runner spawns it to
+    /// read a repository with the normal subagent tools and return one
+    /// final answer. It writes no parent transcript row, no round trip
+    /// through the parent's subagent roster or the spawn ledger, and no
+    /// durable session file.
+    Review,
 }
 
 /// Validated `rlm.spawn` request handed to the child-session host.

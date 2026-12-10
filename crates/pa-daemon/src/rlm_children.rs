@@ -208,6 +208,11 @@ struct ChildRecord {
     /// goes to the engine's refine terminal hook, never the parent
     /// conversation.
     refine_child: bool,
+    /// The hidden review child (`RlmSpawnKind::Review`): its record
+    /// answers `collect` and drives the parent's quiescence, but it is
+    /// absent from the parent's subagent roster, its updates, its
+    /// semantic edges, and its terminal notices.
+    hidden: bool,
     /// The delete or close of this child, kept apart from `run` so a live run
     /// is never faked settled during a delete's kill.
     retirement: Retirement,
@@ -303,6 +308,25 @@ async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
         }
     }
     active
+}
+
+/// Unsettled children as `(all, visible)`: the hidden review child keeps
+/// the parent quiescent (it is real work on the parent's behalf) but is
+/// never counted as one of the parent's subagents.
+async fn unsettled_counts(children: &[Arc<Mutex<ChildRecord>>]) -> (usize, usize) {
+    let mut all = 0;
+    let mut visible = 0;
+    for record in children {
+        let record = record.lock().await;
+        if record.run.funnel_fired() {
+            continue;
+        }
+        all += 1;
+        if !record.hidden {
+            visible += 1;
+        }
+    }
+    (all, visible)
 }
 
 /// Whether any record's settle funnel has not fired yet.
@@ -573,6 +597,10 @@ async fn publish_child_outcome_once_with(
     let epoch = outcome_epoch.load(std::sync::atomic::Ordering::SeqCst);
     let snapshot = {
         let record = record.lock().await;
+        // A hidden review child has no roster row to publish an outcome to.
+        if record.hidden {
+            return true;
+        }
         let snapshot = PublishedChildOutcome {
             epoch,
             active_session_id: record.active_session_id.clone(),
@@ -895,9 +923,31 @@ impl SupervisorChildSessions {
         let mut snapshots = Vec::new();
         for record in children.iter() {
             let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
             snapshots.push(record.snapshot_value());
         }
         snapshots
+    }
+
+    /// One tracked child's full final-assistant text, uncapped: the live
+    /// worker's answer, else its durable session file's last assistant
+    /// row. The hidden review runner reads its child's output through this
+    /// lane (the roster/collect lane caps the text, which a ledger
+    /// proposal can exceed).
+    pub(crate) async fn full_child_answer(&self, child_id: &str) -> Option<String> {
+        let record = self.inner.resolve_record(child_id, "child").await.ok()?;
+        let (active_session_id, session_file) = {
+            let record = record.lock().await;
+            (
+                record.active_session_id.clone(),
+                record.session_file.clone(),
+            )
+        };
+        self.inner
+            .last_assistant_text(&active_session_id, session_file)
+            .await
     }
 
     /// Session directories and optional durable session ids for every tracked
@@ -910,11 +960,14 @@ impl SupervisorChildSessions {
             let children = self.inner.children.lock().await;
             for record in children.iter() {
                 let record = record.lock().await;
-                if !record.session_dir.is_empty() {
-                    let dir = PathBuf::from(&record.session_dir);
-                    if seen.insert(dir.clone()) {
-                        roots.push((dir, record.session_id.clone()));
-                    }
+                // The hidden review child's ledger is its own session's
+                // business, never the parent's export.
+                if record.hidden || record.session_dir.is_empty() {
+                    continue;
+                }
+                let dir = PathBuf::from(&record.session_dir);
+                if seen.insert(dir.clone()) {
+                    roots.push((dir, record.session_id.clone()));
                 }
             }
         }
@@ -949,6 +1002,9 @@ impl SupervisorChildSessions {
         let mut identities = Vec::with_capacity(children.len());
         for record in children.iter() {
             let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
             identities.push(RlmChildIdentity {
                 rlm_child_id: record.rlm_child_id.clone(),
                 active_session_id: record.active_session_id.clone(),
@@ -1109,6 +1165,7 @@ impl SupervisorChildSessions {
                 factory: false,
                 factory_task_busy: None,
                 refine_child: false,
+                hidden: false,
                 retirement: Retirement::live(),
                 session_file: None,
                 last_emitted_status: None,
@@ -1156,6 +1213,18 @@ impl SupervisorChildSessions {
     /// Returns an error when the child teardown fails (the kill times out or errors).
     pub async fn delete_inactive_subagent(&self, child_id: &str) -> Result<&'static str> {
         self.inner.delete_inactive_subagent(child_id).await
+    }
+
+    /// Kill one hidden review child's worker with a plain stop. The review
+    /// child carries no spawn-ledger edge and no durable session file, so
+    /// the delete/tombstone lane does not apply; the record is still retired
+    /// from this parent's registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the child is not hidden or its kill fails.
+    pub(crate) async fn kill_hidden_child(&self, child_id: &str) -> anyhow::Result<()> {
+        self.inner.kill_hidden_child(child_id).await
     }
 
     fn entry(record: &ChildRecord) -> RlmSubagentEntry {
@@ -1252,15 +1321,22 @@ impl SupervisorChildSessionsInner {
     /// notice is delivered. Returns whether the run is settled: a run that a
     /// refused cancel rolled back to running fires nothing.
     pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        {
+        let hidden = {
             let mut record = record.lock().await;
             record.run.apply(RunEvent::Funnel);
             if !record.run.funnel_fired() {
                 return false;
             }
-        }
+            record.hidden
+        };
         self.refresh_running().await;
         self.settle_notify.notify_waiters();
+        // A hidden review child settles its own caller's wait, not the
+        // parent's continuation: firing the hook here would release a goal
+        // or latch the parent's turn while the review is still running.
+        if hidden {
+            return true;
+        }
         let hook = self
             .settle_hook
             .lock()
@@ -1285,10 +1361,10 @@ impl SupervisorChildSessionsInner {
     /// registry after every change that preceded it.
     pub(crate) async fn refresh_running(&self) {
         let children = self.children.lock().await;
-        let active = count_unsettled(&children).await;
+        let (all, visible) = unsettled_counts(&children).await;
         self.active_count
-            .store(active, std::sync::atomic::Ordering::Relaxed);
-        let running = active > 0;
+            .store(visible, std::sync::atomic::Ordering::Relaxed);
+        let running = all > 0;
         self.running.send_if_modified(|current| {
             let changed = *current != running;
             *current = running;
@@ -1455,6 +1531,9 @@ impl SupervisorChildSessionsInner {
     }
 
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
+        if record.lock().await.hidden {
+            return;
+        }
         self.outcome_queue.push();
         let sink = self
             .child_update_sink

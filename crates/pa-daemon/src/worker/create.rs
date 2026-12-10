@@ -182,6 +182,23 @@ impl Worker {
                         }),
                     )
                 }
+                // The hidden review child keeps its child id on the
+                // summary (so a stopped worker's roster row is classified
+                // as a subagent and swept), but has no parent binding: it
+                // is not a family member.
+                Some(metadata)
+                    if metadata.get("kind").and_then(Value::as_str) == Some("review") =>
+                {
+                    (
+                        metadata
+                            .get("rlmChildId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        None,
+                        None,
+                        None,
+                    )
+                }
                 _ => (None, None, None, None),
             };
         let factory_child = payload
@@ -193,6 +210,16 @@ impl Worker {
             .and_then(|metadata| metadata.get("kind"))
             .and_then(Value::as_str)
             == Some("refine");
+        // The hidden review child runs the normal agent engine with no
+        // family binding: its summary keeps the subagent runtime kind (so
+        // agent_observe/agent_message never classify it as a sibling) and
+        // carries no parent edge. Its child id only labels the roster row
+        // so a stopped worker's row is swept.
+        let review_child = payload
+            .get("runtimeMetadata")
+            .and_then(|metadata| metadata.get("kind"))
+            .and_then(Value::as_str)
+            == Some("review");
         let thinking = payload
             .get("thinking")
             .and_then(Value::as_str)
@@ -546,7 +573,7 @@ impl Worker {
                 .or_else(|| core.store.as_ref().and_then(SessionFile::rlm_depth))
                 .unwrap_or(0);
             core.rlm_depth = rlm_depth;
-            core.runtime_kind = if rlm_child_id.is_some() {
+            core.runtime_kind = if rlm_child_id.is_some() || review_child {
                 "subagent".to_string()
             } else {
                 "top-level".to_string()

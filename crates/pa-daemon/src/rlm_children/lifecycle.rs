@@ -109,8 +109,13 @@ impl SupervisorChildSessionsInner {
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
         }
-        if let Some(parent_file) = &identity.session_file {
-            config["parentSessionPath"] = json!(parent_file);
+        // A review child is hidden from the family graph: no parent binding
+        // would let `agent_observe`/`agent_message` classify it as a child
+        // (its runtime kind alone keeps it out of those views).
+        if kind != RlmSpawnKind::Review {
+            if let Some(parent_file) = &identity.session_file {
+                config["parentSessionPath"] = json!(parent_file);
+            }
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
@@ -146,7 +151,11 @@ impl SupervisorChildSessionsInner {
             id: None,
             session_path: None,
             continue_recent: None,
-            no_session: None,
+            // A review child is one-shot and hidden: its in-memory session
+            // gives the parent the same worker, tools, and answer lane as a
+            // normal subagent while leaving no transcript of the review on
+            // disk after the run.
+            no_session: (kind == RlmSpawnKind::Review).then_some(true),
             name: name.map(str::to_string),
             config: Some(config),
             // RLM children never report telemetry (the depth-0 gate installs
@@ -406,7 +415,7 @@ impl SupervisorChildSessionsInner {
 
     /// The child's last assistant text: the live worker's answer, else the
     /// durable session file's last assistant row (the worker is gone).
-    async fn last_assistant_text(
+    pub(super) async fn last_assistant_text(
         &self,
         active_session_id: &str,
         session_file: Option<String>,
@@ -626,7 +635,8 @@ impl SupervisorChildSessionsInner {
                 let completed = {
                     let record = record.lock().await;
                     (matches!(record.run.verdict(), Some(RunVerdict::Done))
-                        && !record.decision_child)
+                        && !record.decision_child
+                        && !record.hidden)
                         .then(|| (record.session_dir.clone(), record.rlm_child_id.clone()))
                 };
                 if let Some((session_dir, child_id)) = completed {
@@ -713,6 +723,11 @@ impl SupervisorChildSessionsInner {
         };
         let (child_session_id, child_dir) = {
             let record = record.lock().await;
+            // A hidden review child has no semantic edge in the parent's
+            // session graph.
+            if record.hidden {
+                return;
+            }
             // A delete in flight owns this child's terminal edge: the
             // delete records a cancel line, so a watcher that wakes inside
             // the kill window must not append a clean return beside it.
@@ -767,6 +782,9 @@ impl SupervisorChildSessionsInner {
         let Some(recorder) = recorder else {
             return;
         };
+        if record.lock().await.hidden {
+            return;
+        }
         let child_session_id = record.lock().await.session_id.clone();
         let Some(child_session_id) = child_session_id else {
             return;
@@ -784,6 +802,11 @@ impl SupervisorChildSessionsInner {
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
+            // The hidden review child's outcome returns to its runner
+            // through collect, never as a parent conversation row.
+            if record.hidden {
+                return;
+            }
             // A refinement child's end reaches its parent engine even when
             // it messaged the parent: its final message is the proposal.
             if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
@@ -902,6 +925,9 @@ impl SupervisorChildSessionsInner {
         record: &Arc<Mutex<ChildRecord>>,
         message: CustomMessage,
     ) {
+        if record.lock().await.hidden {
+            return;
+        }
         if record.lock().await.factory || self.deliver_refine_outcome(record).await {
             return;
         }

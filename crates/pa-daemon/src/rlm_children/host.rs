@@ -225,7 +225,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
                             .await?
                     }
-                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
+                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine | RlmSpawnKind::Review => {
                         resolve_child_model_allowlisted(
                             &this,
                             request.model.as_deref(),
@@ -238,14 +238,23 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
                 let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
-                // Every spawned child — a decision child included —
-                // presents the subagent runtime identity; the decision
-                // flag rides the create command's `decisionChild` key
-                // (the admission projects it onto the ledger edge).
-                let mut runtime_metadata = json!({
+                // The subagent runtime identity: a decision child keeps
+                // it too (its flag rides the create command's
+                // `decisionChild` key, projected onto the ledger edge), a
+                // refine child only changes the metadata kind, and a
+                // review child's kind keeps it out of the ledger.
+                let runtime_metadata_kind = match request.kind {
                     // The refine child: its engine refuses harness writes and
                     // spawns, and its settle hands the proposal to the parent.
-                    "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
+                    RlmSpawnKind::Refine => "refine",
+                    // The review child: the supervisor records no spawn
+                    // ledger edge for it (the admission skips unknown
+                    // kinds), and the worker keeps no durable session file.
+                    RlmSpawnKind::Review => "review",
+                    RlmSpawnKind::Subagent | RlmSpawnKind::Decision => "subagent",
+                };
+                let mut runtime_metadata = json!({
+                    "kind": runtime_metadata_kind,
                     "rlmChildId": child_id,
                     "parentActiveSessionId": this.parent_active_session_id,
                     "rlmDepth": identity.rlm_depth + 1,
@@ -293,6 +302,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     started_at_ms: now_ms(),
                     run: RunState::held(),
                     decision_child: request.kind == RlmSpawnKind::Decision,
+                    hidden: request.kind == RlmSpawnKind::Review,
                     answer_preview: None,
                     answer_text: None,
                     answer_captured: false,
@@ -378,7 +388,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // until the parent records its flight and releases it
             // (`release_child_prompt`), so its settle always finds the flight.
             let refine_child = request.kind == RlmSpawnKind::Refine;
-            let spawning_turn = if refine_child {
+            let review_child = request.kind == RlmSpawnKind::Review;
+            // The review child is driven by its caller's own wait, never by
+            // the parent model's turn: admit its prompt at once so the
+            // review run starts while the parent turn is still open.
+            let spawning_turn = if refine_child || review_child {
                 None
             } else {
                 let turn = *this.parent_turn.borrow();
@@ -557,7 +571,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            let records = this.children.lock().await.clone();
+            let tracked = this.children.lock().await.clone();
+            let mut records = Vec::with_capacity(tracked.len());
+            for record in tracked {
+                if !record.lock().await.hidden {
+                    records.push(record);
+                }
+            }
             // The children's live note and tool count join from the
             // supervisor's pushed roster: one in-memory read, never a busy
             // child worker round trip. A failed read keeps the last values
@@ -749,7 +769,16 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // Resolve targets outside the registry lock: `resolve_record`
             // takes it too, and the tokio mutex is not re-entrant.
             let mut records: Vec<Arc<Mutex<ChildRecord>>> = if targets.is_empty() {
-                this.children.lock().await.clone()
+                // A target-less collect is the model's "wait for all my
+                // children": the hidden review child is not one of them.
+                let tracked = this.children.lock().await.clone();
+                let mut visible = Vec::with_capacity(tracked.len());
+                for record in tracked {
+                    if !record.lock().await.hidden {
+                        visible.push(record);
+                    }
+                }
+                visible
             } else {
                 Vec::with_capacity(targets.len())
             };
