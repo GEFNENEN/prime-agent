@@ -15,6 +15,7 @@
 mod child;
 mod engine;
 mod evidence;
+pub mod ledger;
 mod lifecycle;
 mod limits;
 mod merge;

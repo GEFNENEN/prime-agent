@@ -215,6 +215,7 @@ impl Worker {
         // runtime retires; its late report lands in the stale attempt and is
         // discarded.
         self.review.cancel_active();
+        self.ledger.cancel();
         // Mark the session closed before the children close: the marker keeps
         // settle retries from minting continuations into the retiring session.
         if let Some(agent_engine) = &self.agent_engine {

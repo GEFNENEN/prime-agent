@@ -101,6 +101,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_commands",
     "harness_refinements",
     "review_get_state",
+    "review_audit_now",
     "review_run_now",
     "review_retry_run",
     "review_cancel",
@@ -382,6 +383,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "direct_peer_transport",
                 "opencode_go_accounts",
                 "native_review",
+                "native_review_ledger",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -945,6 +947,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewGetState {
             active_session_id, ..
         }
+        | DaemonCommand::ReviewAuditNow {
+            active_session_id, ..
+        }
         | DaemonCommand::ReviewRunNow {
             active_session_id, ..
         }
@@ -1093,6 +1098,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetCommands { .. } => "get_commands",
         DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
+        DaemonCommand::ReviewAuditNow { .. } => "review_audit_now",
         DaemonCommand::ReviewRunNow { .. } => "review_run_now",
         DaemonCommand::ReviewRetryRun { .. } => "review_retry_run",
         DaemonCommand::ReviewCancel { .. } => "review_cancel",

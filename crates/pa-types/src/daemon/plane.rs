@@ -56,6 +56,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_commands"
         | "harness_refinements"
         | "review_get_state"
+        | "review_audit_now"
         | "review_run_now"
         | "review_delete_run"
         | "review_decide"

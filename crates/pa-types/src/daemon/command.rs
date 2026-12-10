@@ -1018,9 +1018,18 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Manual Review now (#49): starts immediately when idle and quiescent,
-    /// keeps one pending request while busy, and answers `already_running`
-    /// while a review owns the active slot.
+    /// Manual Audit now (#71): spawn one hidden review child for the current
+    /// ledger. This slice has a fixed five-turn window; #73 adds the free
+    /// numeric window.
+    ReviewAuditNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Retired manual Review now (#49). The ledger protocol replaces it with
+    /// `review_audit_now`; the old command never writes review state.
     ReviewRunNow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

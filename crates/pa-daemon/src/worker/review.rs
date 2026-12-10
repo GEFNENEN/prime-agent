@@ -11,7 +11,6 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use pa_types::daemon::{DaemonReviewDecision, DaemonReviewEnable};
 use serde_json::{json, Value};
 
 use super::turn::TurnRunner;
@@ -20,12 +19,15 @@ use super::{
     QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, TurnPolicy, WorkNotify, Worker,
 };
 use crate::protocol::DaemonResponse;
+use crate::review::ledger::{
+    audit_transcript, build_context, parse_proposal, LedgerApplyPolicy, LedgerAuditResult,
+    LedgerAuditStatus, MANUAL_AUDIT_PROMPT, REVIEW_AUDIT_WINDOW_TURNS,
+};
 use crate::review::{
-    current_workspace_fingerprint, decision_kind, fix_status_text, manual_status_text,
-    retry_status_text, run_status_text, ReviewEffectPayload, ReviewEnableOverride, ReviewEngine,
-    ReviewEngineConfig, ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection,
-    ReviewModelSetting, ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink,
-    ReviewTurnKind, ReviewTurnWork,
+    current_workspace_fingerprint, run_status_text, ReviewChildRequest, ReviewChildRunner,
+    ReviewChildStatus, ReviewEffectPayload, ReviewEngine, ReviewEngineConfig,
+    ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection, ReviewModelSetting,
+    ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink, ReviewTurnKind, ReviewTurnWork,
 };
 
 /// The custom row kind of reviewer advice (agent-only, host-authored).
@@ -34,7 +36,8 @@ pub(crate) const REVIEW_ADVICE_CUSTOM_TYPE: &str = "review_advice";
 /// The custom row kind of one auto-continue turn.
 pub(crate) const REVIEW_CONTINUATION_CUSTOM_TYPE: &str = "review_continuation";
 
-/// The queue key of the single parked auto-continue.
+/// The queue key of the single parked auto-continue. Dormant until #76.
+#[allow(dead_code)]
 pub(crate) const REVIEW_CONTINUATION_QUEUE_KEY: &str = "review_auto_continue";
 
 /// Whether durable custom rows claiming a review kind must be refused.
@@ -53,8 +56,10 @@ pub(crate) fn review_message_intake_error() -> String {
 }
 
 impl Worker {
-    /// Install the runtime's effect sink. Runs once at construction; the
-    /// sink clones this worker's seams so no lock or self-reference is held.
+    /// Install the runtime's effect sink. Dormant in this slice: the old
+    /// runtime is never bound, so this sink cannot write review state. #76
+    /// removes it with the rest of the old write path.
+    #[allow(dead_code)]
     pub(crate) fn install_review_sink(&self) {
         let runtime = Arc::downgrade(&self.review);
         let core = Arc::clone(&self.core);
@@ -108,55 +113,40 @@ impl Worker {
         self.review.install_sink(sink);
     }
 
-    /// Rebind the runtime onto the current session after create or a session
-    /// replacement. A session with no durable artifact directory stays
-    /// unbound (review is unavailable rather than writing somewhere else).
+    /// Rebind the active-only ledger onto the current session after create
+    /// or a session replacement. The old review runtime stays unbound: this
+    /// slice disables its automatic triggers and write paths until #74/#76.
+    ///
+    /// A session with no durable artifact directory stays unbound (the
+    /// ledger is unavailable rather than writing somewhere else).
     pub(crate) fn bind_review(&self) {
-        let (binding, latest_turn_id) = {
-            let mut core = self
+        let binding = {
+            let core = self
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let cwd = core.cwd.clone();
-            let Some(store) = core.store.as_mut() else {
+            let Some(store) = core.store.as_ref() else {
+                self.ledger.unbind();
                 return;
             };
             if store.path.as_os_str().is_empty() {
+                self.ledger.unbind();
                 return;
             }
-            let latest_turn_id = store
-                .session_messages(
-                    -32,
-                    32,
-                    |role| matches!(role, "user" | "assistant" | "custom"),
-                    &std::collections::HashSet::new(),
-                )
-                .and_then(|page| {
-                    page.rows.iter().rev().find_map(|(_, _, message)| {
-                        message
-                            .get("turnId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                });
             let Some(artifact_dir) =
                 crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
             else {
+                self.ledger.unbind();
                 return;
             };
-            (
-                crate::review::ReviewBinding {
-                    cwd: std::path::PathBuf::from(&cwd),
-                    artifact_dir,
-                    session_id: store.session_id().to_string(),
-                },
-                latest_turn_id,
-            )
+            crate::review::ReviewBinding {
+                cwd: std::path::PathBuf::from(&cwd),
+                artifact_dir,
+                session_id: store.session_id().to_string(),
+            }
         };
-        self.review.bind(&binding);
-        if let Some(turn_id) = latest_turn_id {
-            self.review.set_current_turn_id(&turn_id);
-        }
+        self.ledger.bind(&binding);
     }
 
     /// The probes the lifecycle reads: turn, queue, children, shells, and the
@@ -181,80 +171,276 @@ impl Worker {
         .await
     }
 
-    /// `review_get_state`: the lazily synced projection.
-    pub(crate) fn handle_review_get_state(&self) -> DaemonResponse {
+    /// `review_get_state`: the ledger snapshot with read-time `stale`
+    /// derivation. No revision is written by a read.
+    pub(crate) async fn handle_review_get_state(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("review_get_state") {
             return response;
         }
-        self.review.refresh();
-        response_success(
-            None,
-            "review_get_state",
-            Some(json!({ "state": self.review.snapshot() })),
-        )
-    }
-
-    /// `review_run_now`: start, queue, or report the one active run.
-    pub(crate) async fn handle_review_run_now(&self) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_run_now") {
-            return response;
-        }
-        if let Some(reason) = self.review.unavailable_reason() {
-            return response_failure(None, "review_run_now", &reason, None);
-        }
-        let observation = self.review_observation().await;
-        let status = self.review.manual_run_now(&observation);
-        response_success(
-            None,
-            "review_run_now",
-            Some(json!({ "status": manual_status_text(status) })),
-        )
-    }
-
-    /// `review_retry_run { runId }`: retry one failed attempt in its chain.
-    pub(crate) async fn handle_review_retry_run(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_retry_run") {
-            return response;
-        }
-        let run_id = payload
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if run_id.is_empty() {
-            return response_failure(
-                None,
-                "review_retry_run",
-                "review_retry_run requires a runId",
-                None,
-            );
-        }
-        if let Some(reason) = self.review.unavailable_reason() {
-            return response_failure(None, "review_retry_run", &reason, None);
-        }
-        let observation = self.review_observation().await;
         let cwd = self
             .core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cwd
             .clone();
-        let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
-        match self.review.retry_run(run_id, &observation, &fingerprint) {
-            Ok(status) => response_success(
-                None,
-                "review_retry_run",
-                Some(json!({ "status": retry_status_text(status) })),
-            ),
-            Err(error) => response_failure(None, "review_retry_run", &error, None),
-        }
+        let fingerprint = if cwd.is_empty() {
+            String::new()
+        } else {
+            current_workspace_fingerprint(Path::new(&cwd)).await
+        };
+        let snapshot = self.ledger.snapshot(Path::new(&cwd), &fingerprint);
+        response_success(None, "review_get_state", Some(json!({ "state": snapshot })))
     }
 
-    /// `review_cancel`: stop the active attempt and clear one parked request.
+    /// `review_audit_now`: spawn one hidden review child for the fixed
+    /// five-turn window. The child's final answer is one `ledger.apply`
+    /// proposal; this handler applies it atomically in the background.
+    pub(crate) async fn handle_review_audit_now(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_audit_now") {
+            return response;
+        }
+        if let Some(value) = payload.get("window") {
+            let supported =
+                value.is_null() || value.as_u64() == Some(u64::from(REVIEW_AUDIT_WINDOW_TURNS));
+            if !supported {
+                return response_failure(
+                    None,
+                    "review_audit_now",
+                    &format!(
+                        "review_audit_now uses the fixed {REVIEW_AUDIT_WINDOW_TURNS}-turn window in this slice"
+                    ),
+                    None,
+                );
+            }
+        }
+        if let Some(reason) = self.ledger.unavailable_reason() {
+            return response_failure(None, "review_audit_now", &reason, None);
+        }
+        if self.ledger.is_active() {
+            return response_failure(
+                None,
+                "review_audit_now",
+                "a review is already running",
+                None,
+            );
+        }
+        let observation = self.review_observation().await;
+        let mut busy = Vec::new();
+        if observation.active_turn {
+            busy.push("a turn is running");
+        }
+        if observation.queued_user_input {
+            busy.push("queued input is waiting");
+        }
+        if observation.running_children > 0 {
+            busy.push("a subagent is running");
+        }
+        if observation.background_shells > 0 {
+            busy.push("a shell is running");
+        }
+        if observation.goal_continuation_armed {
+            busy.push("a goal continuation is armed");
+        }
+        if !busy.is_empty() {
+            return response_failure(
+                None,
+                "review_audit_now",
+                &format!("wait for the session to become idle: {}", busy.join(", ")),
+                None,
+            );
+        }
+        let (cwd, messages) = {
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let messages = core
+                .store
+                .as_ref()
+                .map_or_else(Vec::default, crate::session_store::SessionFile::messages);
+            (core.cwd.clone(), messages)
+        };
+        let window = REVIEW_AUDIT_WINDOW_TURNS;
+        let transcript = audit_transcript(&messages, window);
+        if transcript.trim().is_empty() {
+            self.ledger.mark_nothing_to_review(window);
+            let snapshot = self.ledger.snapshot(Path::new(&cwd), "");
+            emit_ledger_state_changed(
+                &self.core,
+                &self.events,
+                &snapshot.session_id,
+                snapshot.revision,
+                snapshot.generation,
+            );
+            return response_success(
+                None,
+                "review_audit_now",
+                Some(json!({ "status": "nothing_to_review" })),
+            );
+        }
+        let Some(children) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.children.clone())
+        else {
+            return response_failure(
+                None,
+                "review_audit_now",
+                "the hidden review-child runner is unavailable",
+                None,
+            );
+        };
+        let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
+        let start = match self.ledger.begin(window, fingerprint.clone()) {
+            Ok(start) => start,
+            Err(error) => {
+                return response_failure(None, "review_audit_now", &error.reason(), None);
+            }
+        };
+        let context = build_context(
+            &start.ledger,
+            &transcript,
+            Path::new(&cwd),
+            &fingerprint,
+            window,
+        );
+        let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context).with_timeout(
+            std::time::Duration::from_secs(start.settings.timeout_seconds.max(30)),
+        );
+        request.model = start.model_selector();
+        request.thinking = start.thinking();
+        request.cwd = Some(cwd);
+        let runner = ReviewChildRunner::new(children);
+        let ledger = Arc::clone(&self.ledger);
+        let core = Arc::clone(&self.core);
+        let events = Arc::clone(&self.events);
+        let cancel = start.cancel.clone();
+        tokio::spawn(async move {
+            let outcome = runner.run(request, cancel).await;
+            let (result, revision, generation) = match outcome {
+                Ok(outcome) => match outcome.status {
+                    ReviewChildStatus::Completed => match outcome.answer {
+                        Some(answer) => match parse_proposal(&answer) {
+                            Ok(proposal) => {
+                                match start.store.apply(
+                                    &proposal,
+                                    LedgerApplyPolicy::ManualAudit,
+                                    &start.fingerprint,
+                                ) {
+                                    Ok(applied) => {
+                                        let revision = applied.revision;
+                                        let result = LedgerAuditResult {
+                                            status: LedgerAuditStatus::Done,
+                                            finished_at: crate::review::now_ms(),
+                                            window: start.window,
+                                            summary: applied.summary.clone(),
+                                            error: None,
+                                            operations: applied.operations,
+                                        };
+                                        (result, revision, start.ledger.generation)
+                                    }
+                                    Err(error) => {
+                                        let result = LedgerAuditResult {
+                                            status: LedgerAuditStatus::InvalidProposal,
+                                            finished_at: crate::review::now_ms(),
+                                            window: start.window,
+                                            summary: proposal.summary.clone(),
+                                            error: Some(error.reason()),
+                                            operations: 0,
+                                        };
+                                        (result, start.ledger.revision, start.ledger.generation)
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let result = LedgerAuditResult {
+                                    status: LedgerAuditStatus::InvalidProposal,
+                                    finished_at: crate::review::now_ms(),
+                                    window: start.window,
+                                    summary: None,
+                                    error: Some(error),
+                                    operations: 0,
+                                };
+                                (result, start.ledger.revision, start.ledger.generation)
+                            }
+                        },
+                        None => {
+                            let result = LedgerAuditResult {
+                                status: LedgerAuditStatus::Failed,
+                                finished_at: crate::review::now_ms(),
+                                window: start.window,
+                                summary: None,
+                                error: Some(
+                                    "the review child ended without a final answer".to_string(),
+                                ),
+                                operations: 0,
+                            };
+                            (result, start.ledger.revision, start.ledger.generation)
+                        }
+                    },
+                    ReviewChildStatus::Cancelled => {
+                        let result = LedgerAuditResult {
+                            status: LedgerAuditStatus::Cancelled,
+                            finished_at: crate::review::now_ms(),
+                            window: start.window,
+                            summary: None,
+                            error: outcome.error,
+                            operations: 0,
+                        };
+                        (result, start.ledger.revision, start.ledger.generation)
+                    }
+                    ReviewChildStatus::TimedOut => {
+                        let result = LedgerAuditResult {
+                            status: LedgerAuditStatus::TimedOut,
+                            finished_at: crate::review::now_ms(),
+                            window: start.window,
+                            summary: None,
+                            error: outcome.error,
+                            operations: 0,
+                        };
+                        (result, start.ledger.revision, start.ledger.generation)
+                    }
+                    ReviewChildStatus::Failed => {
+                        let result = LedgerAuditResult {
+                            status: LedgerAuditStatus::Failed,
+                            finished_at: crate::review::now_ms(),
+                            window: start.window,
+                            summary: None,
+                            error: outcome.error,
+                            operations: 0,
+                        };
+                        (result, start.ledger.revision, start.ledger.generation)
+                    }
+                },
+                Err(error) => {
+                    let result = LedgerAuditResult {
+                        status: LedgerAuditStatus::Failed,
+                        finished_at: crate::review::now_ms(),
+                        window: start.window,
+                        summary: None,
+                        error: Some(format!("the review child could not run: {error}")),
+                        operations: 0,
+                    };
+                    (result, start.ledger.revision, start.ledger.generation)
+                }
+            };
+            let session_id = start.store.session_id().to_string();
+            ledger.finish(start.seq, result);
+            emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
+        });
+        response_success(
+            None,
+            "review_audit_now",
+            Some(json!({ "status": "started" })),
+        )
+    }
+
+    /// `review_cancel`: cancel the active ledger audit.
     pub(crate) fn handle_review_cancel(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("review_cancel") {
             return response;
         }
-        let cancelled = self.review.cancel_review();
+        let cancelled = self.ledger.cancel();
         response_success(
             None,
             "review_cancel",
@@ -264,202 +450,59 @@ impl Worker {
         )
     }
 
-    /// `review_fix_in_new_turn { findingIds }`: one manual continuation turn
-    /// for the selected chains while the session is quiescent (#59).
-    pub(crate) async fn handle_review_fix_in_new_turn(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_fix_in_new_turn") {
-            return response;
-        }
-        let finding_ids = match payload.get("findingIds") {
-            Some(Value::Array(values)) => {
-                let mut ids = Vec::with_capacity(values.len());
-                for value in values {
-                    let Some(finding_id) = value.as_str() else {
-                        return response_failure(
-                            None,
-                            "review_fix_in_new_turn",
-                            "review_fix_in_new_turn findingIds must be strings",
-                            None,
-                        );
-                    };
-                    ids.push(finding_id.to_string());
-                }
-                ids
-            }
-            None | Some(Value::Null) => {
-                return response_failure(
-                    None,
-                    "review_fix_in_new_turn",
-                    "review_fix_in_new_turn requires findingIds",
-                    None,
-                )
-            }
-            Some(_) => {
-                return response_failure(
-                    None,
-                    "review_fix_in_new_turn",
-                    "review_fix_in_new_turn findingIds must be an array",
-                    None,
-                )
-            }
-        };
-        if finding_ids.is_empty() {
-            return response_failure(
-                None,
-                "review_fix_in_new_turn",
-                "review_fix_in_new_turn requires at least one finding id",
-                None,
-            );
-        }
-        if let Some(reason) = self.review.unavailable_reason() {
-            return response_failure(None, "review_fix_in_new_turn", &reason, None);
-        }
-        let observation = self.review_observation().await;
-        match self.review.fix_in_new_turn(&finding_ids, &observation) {
-            Ok(answer) => response_success(
-                None,
-                "review_fix_in_new_turn",
-                Some(json!({
-                    "outcome": fix_status_text(answer.outcome),
-                    "turnId": answer.turn_id,
-                    "skipped": answer.skipped,
-                })),
-            ),
-            Err(error) => response_failure(None, "review_fix_in_new_turn", &error, None),
-        }
+    /// Retired old review command: the ledger protocol replaces it.
+    fn review_retired(&self, command: &'static str) -> DaemonResponse {
+        response_failure(
+            None,
+            command,
+            &format!("{command} is retired; the review ledger uses review_audit_now"),
+            None,
+        )
     }
 
-    /// `review_delete_run { runId }`: remove one failed/incomplete run row.
-    pub(crate) fn handle_review_delete_run(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_delete_run") {
-            return response;
-        }
-        let run_id = payload
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if run_id.is_empty() {
-            return response_failure(
-                None,
-                "review_delete_run",
-                "review_delete_run requires a runId",
-                None,
-            );
-        }
-        match self.review.delete_run(run_id) {
-            Ok(state) => {
-                response_success(None, "review_delete_run", Some(json!({ "state": state })))
-            }
-            Err(error) => response_failure(None, "review_delete_run", &error, None),
-        }
+    pub(crate) async fn handle_review_run_now(&self) -> DaemonResponse {
+        self.review_retired("review_run_now")
     }
 
-    /// `review_decide { findingId, kind, note? }`.
-    pub(crate) fn handle_review_decide(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_decide") {
-            return response;
-        }
-        let finding_id = payload
-            .get("findingId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if finding_id.is_empty() {
-            return response_failure(
-                None,
-                "review_decide",
-                "review_decide requires a findingId",
-                None,
-            );
-        }
-        let kind = match payload.get("kind") {
-            Some(value) => match serde_json::from_value::<DaemonReviewDecision>(value.clone()) {
-                Ok(kind) => decision_kind(kind),
-                Err(_) => {
-                    return response_failure(
-                        None,
-                        "review_decide",
-                        "review_decide kind must be not_issue, wont_fix, or reopen",
-                        None,
-                    )
-                }
-            },
-            None => {
-                return response_failure(
-                    None,
-                    "review_decide",
-                    "review_decide requires a kind",
-                    None,
-                )
-            }
-        };
-        let note = match payload.get("note") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(note)) => Some(note.clone()),
-            Some(_) => {
-                return response_failure(
-                    None,
-                    "review_decide",
-                    "review_decide note must be a string",
-                    None,
-                )
-            }
-        };
-        match self.review.decide(finding_id, kind, note) {
-            Ok(finding_id) => response_success(
-                None,
-                "review_decide",
-                Some(json!({ "findingId": finding_id })),
-            ),
-            Err(error) => response_failure(None, "review_decide", &error, None),
-        }
+    pub(crate) async fn handle_review_retry_run(&self, _payload: &Value) -> DaemonResponse {
+        self.review_retired("review_retry_run")
     }
 
-    /// `review_update_session { enabled?, autoContinue? }`.
-    pub(crate) fn handle_review_update_session(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_update_session") {
-            return response;
-        }
-        let enabled = match payload.get("enabled") {
-            None | Some(Value::Null) => None,
-            Some(value) => match serde_json::from_value::<DaemonReviewEnable>(value.clone()) {
-                Ok(enable) => Some(match enable {
-                    DaemonReviewEnable::Inherit => ReviewEnableOverride::Inherit,
-                    DaemonReviewEnable::On => ReviewEnableOverride::On,
-                    DaemonReviewEnable::Off => ReviewEnableOverride::Off,
-                }),
-                Err(_) => {
-                    return response_failure(
-                        None,
-                        "review_update_session",
-                        "review_update_session enabled must be inherit, on, or off",
-                        None,
-                    )
-                }
-            },
-        };
-        let auto_continue = match payload.get("autoContinue") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_bool() {
-                Some(auto_continue) => Some(auto_continue),
-                None => {
-                    return response_failure(
-                        None,
-                        "review_update_session",
-                        "review_update_session autoContinue must be a boolean",
-                        None,
-                    )
-                }
-            },
-        };
-        match self.review.update_session(enabled, auto_continue) {
-            Ok(_) => response_success(
-                None,
-                "review_update_session",
-                Some(json!({ "state": self.review.snapshot() })),
-            ),
-            Err(error) => response_failure(None, "review_update_session", &error, None),
-        }
+    pub(crate) async fn handle_review_fix_in_new_turn(&self, _payload: &Value) -> DaemonResponse {
+        self.review_retired("review_fix_in_new_turn")
     }
+
+    pub(crate) fn handle_review_delete_run(&self, _payload: &Value) -> DaemonResponse {
+        self.review_retired("review_delete_run")
+    }
+
+    pub(crate) fn handle_review_decide(&self, _payload: &Value) -> DaemonResponse {
+        self.review_retired("review_decide")
+    }
+
+    pub(crate) fn handle_review_update_session(&self, _payload: &Value) -> DaemonResponse {
+        self.review_retired("review_update_session")
+    }
+}
+
+/// Publish one ledger revision so clients refetch instead of polling.
+fn emit_ledger_state_changed(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<crate::worker::EventPump>,
+    session_id: &str,
+    revision: u64,
+    generation: u64,
+) {
+    emit_worker_event_with(
+        core,
+        events,
+        json!({
+            "type": "review_state_changed",
+            "sessionId": session_id,
+            "revision": revision,
+            "generation": generation,
+        }),
+    );
 }
 
 impl TurnRunner {
@@ -541,6 +584,7 @@ impl TurnRunner {
 
 /// Emit the batch's wire events: one state change per revision, plus the
 /// terminal run row when the batch finished one.
+#[allow(dead_code)]
 fn emit_review_events(
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<crate::worker::EventPump>,
@@ -577,6 +621,7 @@ fn emit_review_events(
 
 /// Spawn one review engine attempt. The plan claims the runtime's in-memory
 /// slot first, so a late report from a replaced attempt is discarded.
+#[allow(dead_code)]
 fn spawn_review(
     runtime: &Arc<ReviewRuntime>,
     request: &crate::review::ReviewStartRequest,
@@ -677,6 +722,7 @@ fn spawn_review(
 }
 
 /// Admit the one auto-continue turn as an invisible follow-up row.
+#[allow(dead_code)]
 fn admit_review_continuation(
     core: &Arc<Mutex<SessionCore>>,
     recovery: &Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,

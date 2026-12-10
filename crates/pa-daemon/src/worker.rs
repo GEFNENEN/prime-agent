@@ -234,9 +234,13 @@ pub struct Worker {
     /// Whole-session replacements are one serialized critical section:
     /// the swap must move the worker onto the replacement as one unit.
     pub(crate) replacement_gate: tokio::sync::Mutex<()>,
-    /// Native review runtime (#57): the session lifecycle, settings cache,
-    /// and active engine attempt. Rebound at create and session replacement.
+    /// The legacy review runtime (#57). Left unbound in this slice: the old
+    /// lifecycle, engine, and write paths are disabled until #76 removes
+    /// them. Keeping the field preserves the dormant turn hooks.
     pub(crate) review: std::sync::Arc<crate::review::ReviewRuntime>,
+    /// The active-only review ledger and its manual-audit state (#71).
+    /// Rebound at create and session replacement.
+    pub(crate) ledger: std::sync::Arc<crate::review::ledger::LedgerRuntime>,
 }
 
 /// The kernel cron wiring the worker hands its session engine: the shared
@@ -448,6 +452,9 @@ impl Worker {
         // the worker's live seams instead of duplicating them.
         let review =
             std::sync::Arc::new(crate::review::ReviewRuntime::new(config.agent_dir.clone()));
+        let ledger = std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
+            config.agent_dir.clone(),
+        ));
         let scheduled = std::sync::Arc::new(crate::scheduled_jobs::ScheduledJobs::new(
             Arc::clone(&core),
             Arc::clone(&work_notify),
@@ -1044,8 +1051,8 @@ impl Worker {
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
             review,
+            ledger,
         };
-        worker.install_review_sink();
         worker
     }
 

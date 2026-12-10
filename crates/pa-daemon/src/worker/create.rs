@@ -791,6 +791,7 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     capabilities.push("kernel_restart".to_string());
     capabilities.push("fork_prepare".to_string());
     capabilities.push("native_review".to_string());
+    capabilities.push("native_review_ledger".to_string());
     capabilities
 }
 

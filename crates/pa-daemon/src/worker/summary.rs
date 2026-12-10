@@ -62,7 +62,7 @@ impl Worker {
         let mut summary = session_summary(core, inputs);
         // The live review runtime owns the authoritative active-attempt flag;
         // the free composer leaves it false for saved/test summaries.
-        summary.reviewing = self.review.is_active();
+        summary.reviewing = self.ledger.is_active();
         // The roster-delta counter at snapshot time: the pull gate orders the
         // summary against its watermark, so a delta still in flight when the pull
         // answered is dropped instead of overwriting the pull's fresher state.
