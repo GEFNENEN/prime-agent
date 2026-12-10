@@ -22,9 +22,10 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
-    audit_selection, build_context, combine_audit_summaries, fix_turn_message, parse_proposal,
-    LedgerApplyPolicy, LedgerAuditResult, LedgerAuditStatus, LedgerDelete, LedgerFinding,
-    MANUAL_AUDIT_PROMPT, REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
+    audit_selection, audit_turn_selection, build_context, combine_audit_summaries,
+    fix_turn_message, parse_proposal, LedgerApplyPolicy, LedgerAuditResult, LedgerAuditStatus,
+    LedgerAuditTrigger, LedgerDelete, LedgerFinding, AUTOMATIC_REVIEW_PROMPT, MANUAL_AUDIT_PROMPT,
+    REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
 };
 use crate::review::{
     current_workspace_fingerprint, run_status_text, ReviewChildRequest, ReviewChildRunner,
@@ -122,8 +123,8 @@ impl Worker {
     }
 
     /// Rebind the active-only ledger onto the current session after create
-    /// or a session replacement. The old review runtime stays unbound: this
-    /// slice disables its automatic triggers and write paths until #74/#76.
+    /// or a session replacement. The old review runtime stays unbound: the
+    /// ledger owns manual Audit and the automatic last-turn review (#74).
     ///
     /// A session with no durable artifact directory stays unbound (the
     /// ledger is unavailable rather than writing somewhere else).
@@ -234,6 +235,15 @@ impl Worker {
                 )
             }
         };
+        // Manual Audit has priority: cancel an in-flight automatic last-turn
+        // child and let its slot close before this run claims it. The
+        // automatic result is transient and never blocks an explicit audit.
+        if self.ledger.cancel_automatic() {
+            let _ = self
+                .ledger
+                .wait_idle(std::time::Duration::from_secs(10))
+                .await;
+        }
         if let Some(reason) = self.ledger.unavailable_reason() {
             return response_failure(None, "review_audit_now", &reason, None);
         }
@@ -283,7 +293,8 @@ impl Worker {
         };
         let selection = audit_selection(&messages, window);
         if selection.chunks.is_empty() {
-            self.ledger.mark_nothing_to_review(window);
+            self.ledger
+                .mark_nothing_to_review(LedgerAuditTrigger::Manual, window);
             let snapshot = self.ledger.snapshot(Path::new(&cwd), "");
             emit_ledger_state_changed(
                 &self.core,
@@ -337,6 +348,7 @@ impl Worker {
                     &current,
                     Path::new(&cwd),
                     &start.fingerprint,
+                    LedgerAuditTrigger::Manual,
                     window,
                     &chunk,
                 );
@@ -455,6 +467,7 @@ impl Worker {
                 Some(_) => LedgerAuditStatus::Partial,
             };
             let result = LedgerAuditResult {
+                trigger: LedgerAuditTrigger::Manual,
                 status,
                 finished_at: crate::review::now_ms(),
                 window,
@@ -834,6 +847,219 @@ impl TurnRunner {
             .and_then(std::sync::Weak::upgrade);
         observe_from_core(&self.core, agent_engine.as_ref(), &self.user_bash).await
     }
+
+    /// Start the best-effort automatic review of the turn that just settled
+    /// (#74). The settle path only spawns: the switch, the transcript, and
+    /// the child all run off it. A queued next turn or a shutdown skips the
+    /// run; there is no pending queue.
+    pub(crate) fn start_automatic_review(&self, completed: bool, more_queued: bool, turn_id: &str) {
+        if !completed || more_queued {
+            return;
+        }
+        if self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown_requested
+        {
+            return;
+        }
+        let Some(agent_engine) = self
+            .inbox_engine
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return;
+        };
+        let Some(children) = agent_engine.children.clone() else {
+            return;
+        };
+        tokio::spawn(run_automatic_review(
+            Arc::clone(&self.ledger),
+            Arc::clone(&self.core),
+            Arc::clone(&self.events),
+            Arc::clone(&self.user_bash),
+            agent_engine,
+            children,
+            turn_id.to_string(),
+        ));
+    }
+}
+
+/// The automatic last-turn review body: read the switch, pin the completed
+/// turn by id, claim the one slot, run one hidden child, and commit its
+/// create/update-only proposal. Every skip is silent: automatic review is
+/// best-effort and never queues or retries.
+async fn run_automatic_review(
+    ledger: Arc<crate::review::ledger::LedgerRuntime>,
+    core: Arc<Mutex<SessionCore>>,
+    events: Arc<crate::worker::EventPump>,
+    user_bash: Arc<crate::user_bash::UserBash>,
+    agent_engine: Arc<crate::agent_engine::AgentSessionEngine>,
+    children: Arc<crate::rlm_children::SupervisorChildSessions>,
+    turn_id: String,
+) {
+    if !ledger.automatic_review_ready() {
+        return;
+    }
+    let (cwd, messages) = {
+        let core = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let messages = core
+            .store
+            .as_ref()
+            .map_or_else(Vec::default, crate::session_store::SessionFile::messages);
+        (core.cwd.clone(), messages)
+    };
+    let selection = audit_turn_selection(&messages, &turn_id);
+    let Some(chunk) = selection.chunks.into_iter().next() else {
+        return;
+    };
+    // A delayed run must not review a turn that is no longer the last one:
+    // the transcript has a newer completed turn, whose own settle triggers
+    // the review. Best-effort review never works backwards.
+    if chunk.last_turn != chunk.total_turns {
+        return;
+    }
+    let observation = observe_from_core(&core, Some(&agent_engine), &user_bash).await;
+    if !observation.auto_quiescent() {
+        return;
+    }
+    let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
+    let start = match ledger.begin_automatic(1, fingerprint) {
+        Ok(start) => start,
+        Err(_) => return,
+    };
+    let session_id = start.store.session_id().to_string();
+    let generation = start.ledger.generation;
+    let mut revision = start.ledger.revision;
+    let context = build_context(
+        &start.ledger,
+        Path::new(&cwd),
+        &start.fingerprint,
+        LedgerAuditTrigger::Automatic,
+        1,
+        &chunk,
+    );
+    let mut request = ReviewChildRequest::new(AUTOMATIC_REVIEW_PROMPT, context).with_timeout(
+        std::time::Duration::from_secs(start.settings.timeout_seconds.max(30)),
+    );
+    request.model = start.model_selector();
+    request.thinking = start.thinking();
+    request.cwd = Some(cwd);
+    let runner = ReviewChildRunner::new(children);
+    let mut result = LedgerAuditResult {
+        trigger: LedgerAuditTrigger::Automatic,
+        status: LedgerAuditStatus::Failed,
+        finished_at: 0,
+        window: 1,
+        chunks_total: 1,
+        chunks_completed: 0,
+        summary: None,
+        error: None,
+        operations: 0,
+    };
+    match runner.run(request, start.cancel.clone()).await {
+        Err(error) => {
+            result.error = Some(format!("the automatic review child could not run: {error}"));
+        }
+        Ok(outcome) => match outcome.status {
+            ReviewChildStatus::Completed => {
+                let Some(answer) = outcome.answer else {
+                    result.error =
+                        Some("the automatic review child ended without a final answer".to_string());
+                    return finish_automatic_review(
+                        &ledger,
+                        &core,
+                        &events,
+                        start.seq,
+                        &session_id,
+                        revision,
+                        generation,
+                        result,
+                    );
+                };
+                if start.cancel.is_cancelled() {
+                    result.status = LedgerAuditStatus::Cancelled;
+                    result.error = Some("review child cancelled".to_string());
+                } else {
+                    match parse_proposal(&answer) {
+                        Ok(proposal) => match start.store.apply(
+                            &proposal,
+                            LedgerApplyPolicy::AutomaticReview,
+                            &start.fingerprint,
+                        ) {
+                            Ok(applied) => {
+                                revision = applied.revision;
+                                result.status = LedgerAuditStatus::Done;
+                                result.operations = applied.operations;
+                                result.chunks_completed = 1;
+                                let summaries = applied.summary.iter().cloned().collect::<Vec<_>>();
+                                result.summary = combine_audit_summaries(&summaries);
+                                if applied.applied {
+                                    emit_ledger_state_changed(
+                                        &core,
+                                        &events,
+                                        &session_id,
+                                        revision,
+                                        generation,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                result.status = LedgerAuditStatus::InvalidProposal;
+                                result.error = Some(error.reason());
+                            }
+                        },
+                        Err(error) => {
+                            result.status = LedgerAuditStatus::InvalidProposal;
+                            result.error = Some(error);
+                        }
+                    }
+                }
+            }
+            ReviewChildStatus::Cancelled => {
+                result.status = LedgerAuditStatus::Cancelled;
+                result.error = outcome.error;
+            }
+            ReviewChildStatus::TimedOut => {
+                result.status = LedgerAuditStatus::TimedOut;
+                result.error = outcome.error;
+            }
+            ReviewChildStatus::Failed => {
+                result.status = LedgerAuditStatus::Failed;
+                result.error = outcome.error;
+            }
+        },
+    }
+    finish_automatic_review(
+        &ledger,
+        &core,
+        &events,
+        start.seq,
+        &session_id,
+        revision,
+        generation,
+        result,
+    );
+}
+
+/// Record and publish the transient automatic result. The event lets the
+/// client clear "reviewing" without polling.
+fn finish_automatic_review(
+    ledger: &Arc<crate::review::ledger::LedgerRuntime>,
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<crate::worker::EventPump>,
+    seq: u64,
+    session_id: &str,
+    revision: u64,
+    generation: u64,
+    mut result: LedgerAuditResult,
+) {
+    result.finished_at = crate::review::now_ms();
+    ledger.finish(seq, result);
+    emit_ledger_state_changed(core, events, session_id, revision, generation);
 }
 
 /// Emit the batch's wire events: one state change per revision, plus the

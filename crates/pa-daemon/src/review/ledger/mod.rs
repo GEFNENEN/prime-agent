@@ -1,5 +1,6 @@
 //! The active-only session review ledger (schema version 2), the manual
-//! audit runner (#71), and the Fix lifecycle (#72).
+//! audit runner (#71), the automatic last-turn review (#74), and the Fix
+//! lifecycle (#72).
 //!
 //! The ledger holds current findings only: no runs, attempts, chains,
 //! decisions, deliveries, or continuations are persisted. The store is the
@@ -24,9 +25,10 @@ pub use apply::{
     LedgerOperation,
 };
 pub use audit::{
-    audit_selection, build_context, combine_audit_summaries, parse_proposal, AuditChunk,
-    AuditSelection, LedgerAuditError, LedgerAuditResult, LedgerAuditStart, LedgerAuditStatus,
-    LedgerRuntime, MANUAL_AUDIT_PROMPT,
+    audit_selection, audit_turn_selection, build_context, combine_audit_summaries, parse_proposal,
+    AuditChunk, AuditSelection, LedgerAuditError, LedgerAuditResult, LedgerAuditStart,
+    LedgerAuditStatus, LedgerAuditTrigger, LedgerRuntime, AUTOMATIC_REVIEW_PROMPT,
+    MANUAL_AUDIT_PROMPT,
 };
 pub use fix::{
     begin_fix, delete_finding, fix_turn_message, settle_fix, FixStart, LedgerActionError,

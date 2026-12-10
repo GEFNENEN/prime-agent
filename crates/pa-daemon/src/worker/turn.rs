@@ -603,6 +603,9 @@ impl TurnRunner {
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
+        // The automatic review pins the completed turn by id; the engine
+        // closure owns the original for row stamping.
+        let review_turn_id = turn_id.clone();
         let turn = tokio::task::spawn_blocking(move || {
             // The engine's own terminal `turn_end` frame keeps the
             // trailing `Done` fallback silent.
@@ -1462,11 +1465,15 @@ impl TurnRunner {
         // The turn is fully unwound: the waiting prompt now resolves, so
         // a client's next request always observes the idle session.
         let settled_outcome = turn_outcome.lock().unwrap().take();
+        let review_turn_completed = matches!(settled_outcome.as_ref(), Some(TurnSettle::Completed));
         if let Some(result) = settled_outcome {
             for done in items_done {
                 let _ = done.send(result.clone());
             }
         }
+        // An opt-in automatic review of this completed turn (#74). The
+        // settle only spawns; queued input skips it.
+        self.start_automatic_review(review_turn_completed, more_queued, &review_turn_id);
         // The compact-trigger round services off the settle as a
         // background task: the queued next prompt's admission never waits
         // on it. The round is the refinement child's spawn — fire-and-wake;

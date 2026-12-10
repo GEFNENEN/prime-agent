@@ -109,8 +109,8 @@ pub struct ConnectionReviewSettings {
     /// evidence stay unchanged.
     #[serde(default)]
     pub output_language: ReviewOutputLanguage,
-    /// Whether new sessions start with automatic post-turn review. Manual
-    /// Review does not depend on this switch.
+    /// Whether every completed agent turn starts one automatic last-turn
+    /// review child. Off by default; manual Audit does not depend on it.
     pub default_enabled: bool,
     #[serde(default)]
     pub updated_at: i64,

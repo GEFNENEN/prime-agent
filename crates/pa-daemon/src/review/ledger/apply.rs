@@ -101,11 +101,12 @@ pub enum LedgerOperation {
     },
 }
 
-/// The authority a proposal runs under. This slice only starts manual audits;
-/// #72/#74 add the automatic policies.
+/// The authority a proposal runs under. A manual audit may curate the whole
+/// ledger; the automatic last-turn review may only add or refresh findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerApplyPolicy {
     ManualAudit,
+    AutomaticReview,
 }
 
 impl LedgerApplyPolicy {
@@ -114,6 +115,33 @@ impl LedgerApplyPolicy {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ManualAudit => "manual_audit",
+            Self::AutomaticReview => "automatic_review",
+        }
+    }
+
+    /// Whether this policy may submit `operation`. Automatic review is
+    /// create/update only: it cannot merge, delete, close, reopen, or change
+    /// a finding's status.
+    #[must_use]
+    pub const fn allows(self, operation: &LedgerOperation) -> bool {
+        match self {
+            Self::ManualAudit => true,
+            Self::AutomaticReview => matches!(
+                operation,
+                LedgerOperation::Create { .. } | LedgerOperation::Update { .. }
+            ),
+        }
+    }
+
+    /// The operation's protocol name for a rejection message.
+    #[must_use]
+    pub const fn operation_name(operation: &LedgerOperation) -> &'static str {
+        match operation {
+            LedgerOperation::Create { .. } => "create",
+            LedgerOperation::Update { .. } => "update",
+            LedgerOperation::Merge { .. } => "merge",
+            LedgerOperation::Delete { .. } => "delete",
+            LedgerOperation::Reopen { .. } => "reopen",
         }
     }
 }
@@ -595,6 +623,13 @@ pub fn apply_proposal(
         applied: 0,
     };
     for operation in &proposal.operations {
+        if !policy.allows(operation) {
+            return Err(format!(
+                "{}: {} is not allowed; automatic review may only create and update findings",
+                policy.name(),
+                LedgerApplyPolicy::operation_name(operation)
+            ));
+        }
         apply_operation(&mut next, &mut context, operation.clone())
             .map_err(|error| format!("{}: {error}", policy.name()))?;
     }
