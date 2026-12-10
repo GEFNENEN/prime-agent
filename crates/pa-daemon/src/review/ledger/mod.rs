@@ -1,5 +1,5 @@
-//! The active-only session review ledger (schema version 2) and the manual
-//! audit runner (#71).
+//! The active-only session review ledger (schema version 2), the manual
+//! audit runner (#71), and the Fix lifecycle (#72).
 //!
 //! The ledger holds current findings only: no runs, attempts, chains,
 //! decisions, deliveries, or continuations are persisted. The store is the
@@ -7,9 +7,15 @@
 //! A manual audit spawns one hidden review child through the #70 runner; the
 //! child's only ledger write is a final `ledger.apply` proposal, which this
 //! module validates and commits atomically.
+//!
+//! A batch Fix is one normal host turn: selected open findings move to
+//! `fixing`, the turn settles them to `awaiting_verification`, and a failure
+//! or abort returns them to `open`. `Mark fixed` and `Won't fix` delete the
+//! row immediately with no decision, tombstone, archive, or undo.
 
 mod apply;
 mod audit;
+mod fix;
 mod schema;
 mod store;
 
@@ -20,6 +26,10 @@ pub use apply::{
 pub use audit::{
     audit_transcript, build_context, parse_proposal, LedgerAuditError, LedgerAuditResult,
     LedgerAuditStart, LedgerAuditStatus, LedgerRuntime, MANUAL_AUDIT_PROMPT,
+};
+pub use fix::{
+    begin_fix, delete_finding, fix_turn_message, settle_fix, FixStart, LedgerActionError,
+    LedgerDelete, LedgerMutation,
 };
 pub use schema::{
     canonical_ledger_key, dedupe_evidence, finding_is_stale, migrate_legacy_state,

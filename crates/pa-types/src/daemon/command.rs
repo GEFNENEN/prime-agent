@@ -146,14 +146,14 @@ pub enum DaemonReviewEnable {
     Off,
 }
 
-/// A user's explicit finding decision (#47): `not_issue` / `wont_fix` close the
-/// chain and suppress later reviewer noise; `reopen` explicitly reopens it.
+/// A user's direct ledger action (#72). Both delete the finding immediately:
+/// `Mark fixed` and `Won't fix` carry no decision record, tombstone, archive,
+/// or undo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonReviewDecision {
-    NotIssue,
+    MarkFixed,
     WontFix,
-    Reopen,
 }
 
 /// One connection-level reviewer model selection (#52): an explicit provider
@@ -1068,7 +1068,7 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// A user decision about one finding chain (#47).
+    /// Delete one ledger finding (#72): `mark_fixed` or `wont_fix`.
     ReviewDecide {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1080,8 +1080,8 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Manual Fix in new turn (#59): one host continuation turn for the
-    /// selected open chains, at most one per chain (#49).
+    /// Manual batch Fix (#72): one normal host turn for the selected open
+    /// findings. There is no per-finding continuation budget.
     ReviewFixInNewTurn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use pa_types::daemon::DaemonReviewDecision;
+
 use super::turn::TurnRunner;
 use super::{
     checkpoint_queue_recovery, emit_worker_event_with, response_failure, response_success,
@@ -20,8 +22,9 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
-    audit_transcript, build_context, parse_proposal, LedgerApplyPolicy, LedgerAuditResult,
-    LedgerAuditStatus, MANUAL_AUDIT_PROMPT, REVIEW_AUDIT_WINDOW_TURNS,
+    audit_transcript, build_context, fix_turn_message, parse_proposal, LedgerApplyPolicy,
+    LedgerAuditResult, LedgerAuditStatus, LedgerDelete, LedgerFinding, MANUAL_AUDIT_PROMPT,
+    REVIEW_AUDIT_WINDOW_TURNS,
 };
 use crate::review::{
     current_workspace_fingerprint, run_status_text, ReviewChildRequest, ReviewChildRunner,
@@ -33,12 +36,17 @@ use crate::review::{
 /// The custom row kind of reviewer advice (agent-only, host-authored).
 pub(crate) const REVIEW_ADVICE_CUSTOM_TYPE: &str = "review_advice";
 
-/// The custom row kind of one auto-continue turn.
+/// The custom row kind of a review-started host turn: the legacy
+/// auto-continue row and the ledger batch-Fix marker share the shape, but
+/// only the Fix row is emitted today.
 pub(crate) const REVIEW_CONTINUATION_CUSTOM_TYPE: &str = "review_continuation";
 
 /// The queue key of the single parked auto-continue. Dormant until #76.
 #[allow(dead_code)]
 pub(crate) const REVIEW_CONTINUATION_QUEUE_KEY: &str = "review_auto_continue";
+
+/// The queue key of the one queued batch-Fix host turn.
+pub(crate) const REVIEW_FIX_QUEUE_KEY: &str = "review_fix";
 
 /// Whether durable custom rows claiming a review kind must be refused.
 #[must_use]
@@ -468,16 +476,194 @@ impl Worker {
         self.review_retired("review_retry_run")
     }
 
-    pub(crate) async fn handle_review_fix_in_new_turn(&self, _payload: &Value) -> DaemonResponse {
-        self.review_retired("review_fix_in_new_turn")
+    /// `review_fix_in_new_turn { findingIds }`: one batch Fix host turn for
+    /// the selected open findings. The turn is a normal host turn; the
+    /// daemon records its settle and creates no continuation record.
+    pub(crate) async fn handle_review_fix_in_new_turn(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_fix_in_new_turn") {
+            return response;
+        }
+        let finding_ids = match payload.get("findingIds") {
+            Some(Value::Array(values)) => {
+                let mut ids = Vec::with_capacity(values.len());
+                for value in values {
+                    let Some(finding_id) = value.as_str() else {
+                        return response_failure(
+                            None,
+                            "review_fix_in_new_turn",
+                            "review_fix_in_new_turn findingIds must be strings",
+                            None,
+                        );
+                    };
+                    ids.push(finding_id.to_string());
+                }
+                ids
+            }
+            None | Some(Value::Null) => {
+                return response_failure(
+                    None,
+                    "review_fix_in_new_turn",
+                    "review_fix_in_new_turn requires findingIds",
+                    None,
+                )
+            }
+            Some(_) => {
+                return response_failure(
+                    None,
+                    "review_fix_in_new_turn",
+                    "review_fix_in_new_turn findingIds must be an array",
+                    None,
+                )
+            }
+        };
+        if finding_ids.is_empty() {
+            return response_failure(
+                None,
+                "review_fix_in_new_turn",
+                "review_fix_in_new_turn requires at least one finding id",
+                None,
+            );
+        }
+        let observation = self.review_observation().await;
+        let mut busy = Vec::new();
+        if observation.active_turn {
+            busy.push("a turn is running");
+        }
+        if observation.queued_user_input {
+            busy.push("queued input is waiting");
+        }
+        if observation.running_children > 0 {
+            busy.push("a subagent is running");
+        }
+        if observation.background_shells > 0 {
+            busy.push("a shell is running");
+        }
+        if observation.goal_continuation_armed {
+            busy.push("a goal continuation is armed");
+        }
+        if self.ledger.is_active() {
+            busy.push("a review is running");
+        }
+        if !busy.is_empty() {
+            return response_success(
+                None,
+                "review_fix_in_new_turn",
+                Some(json!({
+                    "outcome": "busy",
+                    "skipped": [],
+                    "detail": format!("wait for the session to become idle: {}", busy.join(", ")),
+                })),
+            );
+        }
+        match self.ledger.begin_fix(&finding_ids) {
+            Ok(start) if start.findings.is_empty() => response_success(
+                None,
+                "review_fix_in_new_turn",
+                Some(json!({
+                    "outcome": "no_eligible_findings",
+                    "skipped": start.skipped,
+                })),
+            ),
+            Ok(start) => {
+                let Some(mutation) = start.mutation else {
+                    return response_success(
+                        None,
+                        "review_fix_in_new_turn",
+                        Some(json!({
+                            "outcome": "no_eligible_findings",
+                            "skipped": start.skipped,
+                        })),
+                    );
+                };
+                admit_fix_turn(
+                    &self.core,
+                    &self.recovery,
+                    &self.work_notify,
+                    &fix_turn_message(&start.findings),
+                    &start.findings,
+                );
+                emit_ledger_state_changed(
+                    &self.core,
+                    &self.events,
+                    &mutation.session_id,
+                    mutation.revision,
+                    mutation.generation,
+                );
+                response_success(
+                    None,
+                    "review_fix_in_new_turn",
+                    Some(json!({
+                        "outcome": "started",
+                        "skipped": start.skipped,
+                    })),
+                )
+            }
+            Err(error) => response_failure(None, "review_fix_in_new_turn", &error.reason(), None),
+        }
     }
 
     pub(crate) fn handle_review_delete_run(&self, _payload: &Value) -> DaemonResponse {
         self.review_retired("review_delete_run")
     }
 
-    pub(crate) fn handle_review_decide(&self, _payload: &Value) -> DaemonResponse {
-        self.review_retired("review_decide")
+    /// `review_decide { findingId, kind }`: `Mark fixed` and `Won't fix`
+    /// both delete the finding immediately. No decision, tombstone, archive,
+    /// or undo is written.
+    pub(crate) fn handle_review_decide(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_decide") {
+            return response;
+        }
+        let finding_id = payload
+            .get("findingId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if finding_id.is_empty() {
+            return response_failure(
+                None,
+                "review_decide",
+                "review_decide requires a findingId",
+                None,
+            );
+        }
+        let Some(kind) = payload.get("kind") else {
+            return response_failure(
+                None,
+                "review_decide",
+                "review_decide kind must be mark_fixed or wont_fix",
+                None,
+            );
+        };
+        if serde_json::from_value::<DaemonReviewDecision>(kind.clone()).is_err() {
+            return response_failure(
+                None,
+                "review_decide",
+                "review_decide kind must be mark_fixed or wont_fix",
+                None,
+            );
+        }
+        match self.ledger.delete_finding(finding_id) {
+            Ok(LedgerDelete::Deleted(mutation)) => {
+                emit_ledger_state_changed(
+                    &self.core,
+                    &self.events,
+                    &mutation.session_id,
+                    mutation.revision,
+                    mutation.generation,
+                );
+                response_success(
+                    None,
+                    "review_decide",
+                    Some(json!({ "status": "deleted", "revision": mutation.revision })),
+                )
+            }
+            Ok(LedgerDelete::NotFound) => response_success(
+                None,
+                "review_decide",
+                Some(json!({ "status": "not_found" })),
+            ),
+            Err(error) => response_failure(None, "review_decide", &error.reason(), None),
+        }
     }
 
     pub(crate) fn handle_review_update_session(&self, _payload: &Value) -> DaemonResponse {
@@ -527,6 +713,43 @@ impl TurnRunner {
             ReviewTurnKind::HostContinuation
         } else {
             ReviewTurnKind::User
+        }
+    }
+
+    /// The finding ids of one queued batch-Fix host turn, or `None`.
+    ///
+    /// The marker row carries `details.findingIds`; a turn without them is
+    /// an ordinary host turn.
+    #[must_use]
+    pub(crate) fn review_fix_targets(first: &QueuedItem) -> Option<Vec<String>> {
+        let row = first.custom_message.as_ref()?;
+        if row.get("customType").and_then(Value::as_str) != Some(REVIEW_CONTINUATION_CUSTOM_TYPE) {
+            return None;
+        }
+        let ids = row
+            .get("details")?
+            .get("findingIds")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    /// Settle the batch-Fix targets after their turn: a normal completion
+    /// awaits verification, a failure or abort returns them to `open`.
+    pub(crate) fn settle_review_fix(&self, targets: &[String], completed: bool) {
+        match self.ledger.settle_fix(targets, completed) {
+            Ok(Some(mutation)) => emit_ledger_state_changed(
+                &self.core,
+                &self.events,
+                &mutation.session_id,
+                mutation.revision,
+                mutation.generation,
+            ),
+            Ok(None) => {}
+            Err(error) => eprintln!("pa-daemon: review fix settle failed: {}", error.reason()),
         }
     }
 
@@ -766,6 +989,66 @@ fn admit_review_continuation(
         core,
         QueueCheckpoint::Admitted {
             operation: "review_auto_continue",
+        },
+    );
+    work_notify.notify_waiters();
+}
+
+/// Queue the one batch-Fix host turn: an injected custom row that lists the
+/// target findings. No synthetic user message and no continuation record.
+fn admit_fix_turn(
+    core: &Arc<Mutex<SessionCore>>,
+    recovery: &Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,
+    work_notify: &Arc<WorkNotify>,
+    message: &str,
+    findings: &[LedgerFinding],
+) {
+    let row = json!({
+        "role": "custom",
+        "customType": REVIEW_CONTINUATION_CUSTOM_TYPE,
+        "content": message,
+        "display": false,
+        "details": {
+            "kind": "manual",
+            "findingIds": findings
+                .iter()
+                .map(|finding| finding.finding_id.clone())
+                .collect::<Vec<_>>(),
+            "findings": findings
+                .iter()
+                .map(|finding| json!({
+                    "findingId": finding.finding_id,
+                    "severity": finding.severity,
+                    "summary": finding.summary,
+                }))
+                .collect::<Vec<_>>(),
+        },
+        "timestamp": crate::review::now_ms(),
+    });
+    {
+        let mut core = core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core.follow_up.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: message.to_string(),
+            custom_message: Some(row),
+            agent_message: None,
+            queue_key: Some(REVIEW_FIX_QUEUE_KEY.to_string()),
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: false,
+            policy: TurnPolicy::Injected,
+            forced_batch: false,
+        });
+    }
+    checkpoint_queue_recovery(
+        recovery,
+        core,
+        QueueCheckpoint::Admitted {
+            operation: "review_fix",
         },
     );
     work_notify.notify_waiters();

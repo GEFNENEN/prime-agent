@@ -59,9 +59,9 @@ pub use merge::{
 };
 pub use prompt::REVIEW_SYSTEM_PROMPT;
 pub use runtime::{
-    decision_kind, fix_status_text, manual_status_text, retry_status_text, run_status_text,
-    ReviewBinding, ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime,
-    ReviewSink, ReviewStateSnapshot,
+    fix_status_text, manual_status_text, retry_status_text, run_status_text, ReviewBinding,
+    ReviewEffectPayload, ReviewFixInNewTurn, ReviewRunPlan, ReviewRuntime, ReviewSink,
+    ReviewStateSnapshot,
 };
 pub use schema::{
     active_decision, now_ms, ReviewChangeAction, ReviewClosure, ReviewClosureKind,

@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pa_types::daemon::{DaemonReviewDecision, ReviewOutputLanguage};
+use pa_types::daemon::ReviewOutputLanguage;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -1079,16 +1079,6 @@ fn fail_closed(state: &mut RuntimeState, reason: &str) {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Map the wire decision to the store's decision kind.
-#[must_use]
-pub fn decision_kind(kind: DaemonReviewDecision) -> ReviewDecisionKind {
-    match kind {
-        DaemonReviewDecision::NotIssue => ReviewDecisionKind::NotIssue,
-        DaemonReviewDecision::WontFix => ReviewDecisionKind::WontFix,
-        DaemonReviewDecision::Reopen => ReviewDecisionKind::Reopen,
-    }
 }
 
 /// The wire text of one Review now status.

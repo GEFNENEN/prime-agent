@@ -19,6 +19,10 @@ use super::super::runtime::ReviewBinding;
 use super::super::schema::now_ms;
 use super::super::settings::{read_connection_settings, ConnectionReviewSettings};
 use super::apply::{validate_proposal_shape, LedgerApplyProposal};
+use super::fix::{
+    begin_fix as begin_ledger_fix, delete_finding as delete_ledger_finding,
+    settle_fix as settle_ledger_fix, FixStart, LedgerActionError, LedgerDelete, LedgerMutation,
+};
 use super::schema::{
     finding_is_stale, LedgerActiveAudit, LedgerFindingView, LedgerLastAudit, LedgerSnapshot,
     ReviewLedger, REVIEW_AUDIT_WINDOW_TURNS,
@@ -277,6 +281,49 @@ impl LedgerRuntime {
                     .map(|error| error.reason()),
             },
         }
+    }
+
+    fn ledger_store(&self) -> Result<LedgerStore, LedgerActionError> {
+        let binding = self.binding().map_err(|_| LedgerActionError::NotBound)?;
+        Ok(LedgerStore::new(&binding.artifact_dir, &binding.session_id))
+    }
+
+    /// Start one batch Fix: move every selected open finding to `fixing`,
+    /// count the attempt, and return the rows the host turn must address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerActionError`] when the ledger is unbound or unreadable.
+    pub fn begin_fix(&self, finding_ids: &[String]) -> Result<FixStart, LedgerActionError> {
+        let store = self.ledger_store()?;
+        begin_ledger_fix(&store, finding_ids)
+            .map_err(|error| LedgerActionError::Unavailable(error.reason()))
+    }
+
+    /// Settle the targets of one finished Fix turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerActionError`] when the ledger is unbound or unreadable.
+    pub fn settle_fix(
+        &self,
+        finding_ids: &[String],
+        completed: bool,
+    ) -> Result<Option<LedgerMutation>, LedgerActionError> {
+        let store = self.ledger_store()?;
+        settle_ledger_fix(&store, finding_ids, completed)
+            .map_err(|error| LedgerActionError::Unavailable(error.reason()))
+    }
+
+    /// Delete one finding for `Mark fixed` or `Won't fix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerActionError`] when the ledger is unbound or unreadable.
+    pub fn delete_finding(&self, finding_id: &str) -> Result<LedgerDelete, LedgerActionError> {
+        let store = self.ledger_store()?;
+        delete_ledger_finding(&store, finding_id)
+            .map_err(|error| LedgerActionError::Unavailable(error.reason()))
     }
 
     fn binding(&self) -> Result<ReviewBinding, String> {

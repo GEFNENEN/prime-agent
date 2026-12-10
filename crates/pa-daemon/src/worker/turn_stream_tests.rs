@@ -88,6 +88,9 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         review: std::sync::Arc::new(crate::review::ReviewRuntime::new(std::path::PathBuf::from(
             "/tmp",
         ))),
+        ledger: std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
+            std::path::PathBuf::from("/tmp"),
+        )),
     }
 }
 

@@ -924,6 +924,7 @@ impl Worker {
             inbox_arrivals: std::sync::Arc::clone(&inbox_arrivals),
             inbox_engine: agent_engine.as_ref().map(std::sync::Arc::downgrade),
             review: std::sync::Arc::clone(&review),
+            ledger: std::sync::Arc::clone(&ledger),
         };
         tokio::spawn(async move {
             runner.run().await;
