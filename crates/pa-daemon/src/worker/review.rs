@@ -467,6 +467,15 @@ impl TurnRunner {
     /// agent-message, scheduled, and goal rows are host turns.
     #[must_use]
     pub(crate) fn review_turn_kind(first: &QueuedItem) -> ReviewTurnKind {
+        if first
+            .custom_message
+            .as_ref()
+            .and_then(|row| row.get("customType"))
+            .and_then(Value::as_str)
+            == Some(REVIEW_CONTINUATION_CUSTOM_TYPE)
+        {
+            return ReviewTurnKind::FixContinuation;
+        }
         let host = first.policy == TurnPolicy::Injected
             || first.custom_message.is_some()
             || first.agent_message.is_some()

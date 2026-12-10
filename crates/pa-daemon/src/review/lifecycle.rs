@@ -69,6 +69,10 @@ pub enum ReviewTurnKind {
     /// another host turn). Reviewer advice is only delivered at a user turn, so
     /// no delivery happens here.
     HostContinuation,
+    /// A host turn carrying native-review Fix advice. Unlike a routine host
+    /// turn, it is reviewed after it settles even when its answer is short and
+    /// it changed no files: verification is the point of the turn.
+    FixContinuation,
 }
 
 /// The work facts that classify one settled primary turn.
@@ -381,6 +385,9 @@ pub struct ReviewLifecycle {
     /// The transcript turn currently being run; reviews started after it
     /// settles bind to this id so the client can scan that turn card.
     current_turn_id: Option<String>,
+    /// The class of the current turn. A Fix continuation is always reviewed
+    /// after it settles, even when the short-answer heuristic would skip it.
+    current_turn_kind: ReviewTurnKind,
     pending: Option<PendingReview>,
     pending_retry_source: Option<String>,
     active: Option<u64>,
@@ -421,6 +428,7 @@ impl ReviewLifecycle {
             generation: state.generation,
             source_seq: state.source_seq,
             current_turn_id: None,
+            current_turn_kind: ReviewTurnKind::User,
             pending: None,
             pending_retry_source: None,
             active: None,
@@ -534,11 +542,14 @@ impl ReviewLifecycle {
         {
             self.pending = None;
         }
+        self.current_turn_kind = kind;
         let auto_cancelled = self.pending_auto.take().is_some();
         if auto_cancelled {
             let reason = match kind {
                 ReviewTurnKind::User => ReviewCancellationReason::SupersededByUserTurn,
-                ReviewTurnKind::HostContinuation => ReviewCancellationReason::SupersededByHostTurn,
+                ReviewTurnKind::HostContinuation | ReviewTurnKind::FixContinuation => {
+                    ReviewCancellationReason::SupersededByHostTurn
+                }
             };
             effect
                 .events
@@ -581,6 +592,11 @@ impl ReviewLifecycle {
         observation: &ReviewObservation,
     ) -> ReviewLifecycleEffect {
         let mut effect = self.effect();
+        // A review Fix turn exists to apply advice, not to produce a long
+        // answer or a diff. Review it even when the ordinary substantive
+        // heuristic (tools, diff, 1,500-character answer) would skip it.
+        let review_worthy =
+            work.is_substantive() || self.current_turn_kind == ReviewTurnKind::FixContinuation;
         if !self.enabled
             && self
                 .pending
@@ -590,7 +606,7 @@ impl ReviewLifecycle {
         }
         if self.active.is_some() {
             if self.enabled
-                && work.is_substantive()
+                && review_worthy
                 && !observation.active_turn
                 && !observation.queued_user_input
                 && self.pending.is_none()
@@ -613,7 +629,7 @@ impl ReviewLifecycle {
             return effect;
         }
         if self.enabled
-            && work.is_substantive()
+            && review_worthy
             && !observation.active_turn
             && !observation.queued_user_input
         {

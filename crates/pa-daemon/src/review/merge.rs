@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 use pa_types::ai::Usage;
 
+use super::prompt::normalize_slug;
 use super::schema::{
     active_decision, ReviewChangeAction, ReviewClosure, ReviewClosureKind, ReviewContinuation,
     ReviewContinuationKind, ReviewDecision, ReviewDecisionKind, ReviewDelivery,
@@ -384,6 +385,53 @@ struct MergeContext<'a> {
     now: i64,
 }
 
+/// The stable key prefix a file name contributes when a reviewer repeats the
+/// path inside the key. The daemon already scopes keys by path, so
+/// `README.md` plus a `readme-md-…` key is the same issue as the key without
+/// that prefix, not a new chain.
+fn path_key_prefix(path: &str) -> String {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    normalize_slug(file_name)
+}
+
+/// Canonicalize a reviewer key by removing the file-name prefix. The stored
+/// key is left untouched; this is only a matching aid for a duplicate key.
+fn canonical_normalized(path: &str, normalized: &str) -> String {
+    let prefix = path_key_prefix(path);
+    if prefix.is_empty() {
+        return normalized.to_string();
+    }
+    let dashed = format!("{prefix}-");
+    normalized
+        .strip_prefix(&dashed)
+        .filter(|rest| !rest.is_empty())
+        .map_or_else(|| normalized.to_string(), ToString::to_string)
+}
+
+/// Find a finding on the same path whose key carries the file-name prefix this
+/// candidate included. Exact keys are checked first by the caller. Any status
+/// is matched so a prefixed duplicate of a closed chain stays suppressed and a
+/// prefixed recurrence of a resolved chain rejoins that chain.
+fn find_canonical_index(state: &ReviewState, candidate: &ReviewFindingCandidate) -> Option<usize> {
+    let canonical = canonical_normalized(&candidate.path, &candidate.normalized);
+    state.findings.iter().position(|finding| {
+        finding.path.eq_ignore_ascii_case(&candidate.path)
+            && canonical_normalized(&finding.path, &finding.normalized) == canonical
+    })
+}
+
+/// Find a finding from a resolution key that still repeats the file-name
+/// prefix. Resolution keys carry `path#normalized`; exact matching has already
+/// failed when this runs.
+fn find_canonical_key_index(state: &ReviewState, key: &str) -> Option<usize> {
+    let (path, normalized) = key.rsplit_once('#')?;
+    let canonical = canonical_normalized(path, normalized);
+    state.findings.iter().rposition(|finding| {
+        finding.path.eq_ignore_ascii_case(path)
+            && canonical_normalized(&finding.path, &finding.normalized) == canonical
+    })
+}
+
 fn apply_candidate(
     state: &mut ReviewState,
     context: &MergeContext<'_>,
@@ -403,7 +451,9 @@ fn apply_candidate(
         ));
         return;
     }
-    let Some(index) = find_finding_index(state, &candidate.key) else {
+    let Some(index) = find_finding_index(state, &candidate.key)
+        .or_else(|| find_canonical_index(state, candidate))
+    else {
         state.findings.push(new_finding(
             candidate,
             context.run_id,
@@ -417,11 +467,12 @@ fn apply_candidate(
         ));
         return;
     };
+    let matched_key = state.findings[index].key.clone();
     let existing_status = state.findings[index].status;
     if state.findings[index].updated_revision > context.started_revision {
         changes.push(change(
             ReviewChangeAction::SkippedUser,
-            &candidate.key,
+            &matched_key,
             "finding changed after the run started",
         ));
         return;
@@ -430,7 +481,7 @@ fn apply_candidate(
         ReviewFindingStatus::Closed => {
             changes.push(change(
                 ReviewChangeAction::Ignored,
-                &candidate.key,
+                &matched_key,
                 "closed chain stays suppressed",
             ));
         }
@@ -450,7 +501,7 @@ fn apply_candidate(
             arm_delivery(finding, context.run_id, context.now);
             changes.push(change(
                 ReviewChangeAction::Updated,
-                &candidate.key,
+                &matched_key,
                 candidate.summary.clone(),
             ));
         }
@@ -466,7 +517,7 @@ fn apply_candidate(
             finding.reopened_at = Some(context.now);
             changes.push(change(
                 ReviewChangeAction::Raised,
-                &candidate.key,
+                &matched_key,
                 candidate.summary.clone(),
             ));
         }
@@ -480,7 +531,9 @@ fn apply_resolution(
     status: ReviewFindingStatus,
     changes: &mut Vec<ReviewRunChange>,
 ) {
-    let Some(index) = find_finding_index(state, key) else {
+    let Some(index) =
+        find_finding_index(state, key).or_else(|| find_canonical_key_index(state, key))
+    else {
         changes.push(change(ReviewChangeAction::Ignored, key, "unknown finding"));
         return;
     };
@@ -492,7 +545,7 @@ fn apply_resolution(
     if existing_status != ReviewFindingStatus::Open {
         changes.push(change(
             ReviewChangeAction::Ignored,
-            key,
+            &existing_key,
             "finding is not open",
         ));
         return;
@@ -500,7 +553,7 @@ fn apply_resolution(
     if existing_revision > context.started_revision {
         changes.push(change(
             ReviewChangeAction::SkippedUser,
-            key,
+            &existing_key,
             "finding changed after the run started",
         ));
         return;
@@ -510,7 +563,7 @@ fn apply_resolution(
     {
         changes.push(change(
             ReviewChangeAction::SkippedUser,
-            key,
+            &existing_key,
             format!("user decision {} wins", decision.kind_note()),
         ));
         return;
@@ -519,7 +572,11 @@ fn apply_resolution(
         ReviewFindingStatus::Resolved => ReviewClosureKind::Resolved,
         ReviewFindingStatus::Withdrawn => ReviewClosureKind::Withdrawn,
         ReviewFindingStatus::Open | ReviewFindingStatus::Closed => {
-            changes.push(change(ReviewChangeAction::Ignored, key, "no closure"));
+            changes.push(change(
+                ReviewChangeAction::Ignored,
+                &existing_key,
+                "no closure",
+            ));
             return;
         }
     };
@@ -539,7 +596,7 @@ fn apply_resolution(
     finding.delivery = ReviewDelivery::default();
     finding.updated_at = context.now;
     finding.updated_revision = context.revision;
-    changes.push(change(action, key, "reviewer closed the finding"));
+    changes.push(change(action, &existing_key, "reviewer closed the finding"));
 }
 
 /// Record a user decision. `not_issue`/`wont_fix` close the current finding

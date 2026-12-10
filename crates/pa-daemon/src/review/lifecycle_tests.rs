@@ -170,6 +170,33 @@ fn routine_turn_never_starts_a_review() {
 }
 
 #[test]
+fn a_fix_continuation_is_reviewed_even_when_the_answer_is_short() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    lifecycle
+        .on_turn_started(ReviewTurnKind::FixContinuation, "fp-a")
+        .expect("turn started");
+    let effect = lifecycle.on_turn_settled(ReviewTurnWork::default(), &observation());
+    assert!(matches!(
+        effect.actions.as_slice(),
+        [ReviewLifecycleAction::StartReview(_)]
+    ));
+    assert_eq!(lifecycle.state(), ReviewLifecycleState::Running);
+}
+
+#[test]
+fn a_routine_host_turn_still_needs_substantive_work() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut lifecycle = open_lifecycle(&temp, true, false);
+    lifecycle
+        .on_turn_started(ReviewTurnKind::HostContinuation, "fp-a")
+        .expect("turn started");
+    let effect = lifecycle.on_turn_settled(ReviewTurnWork::default(), &observation());
+    assert!(effect.actions.is_empty());
+    assert_eq!(lifecycle.state(), ReviewLifecycleState::Idle);
+}
+
+#[test]
 fn substantive_turn_schedules_exactly_one_review() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut lifecycle = open_lifecycle(&temp, true, false);

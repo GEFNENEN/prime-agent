@@ -398,6 +398,82 @@ fn continuation_is_recorded_once_per_chain() {
 }
 
 #[test]
+fn a_path_prefixed_duplicate_key_updates_the_open_chain() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = test_store(&temp);
+    let first = begin(&store, 1_000);
+    let mut first_candidate = candidate(
+        "readme-adr-reference-mischaracterized",
+        "fp-a",
+        ReviewSeverity::Nit,
+    );
+    first_candidate.key = "readme.md#readme-adr-reference-mischaracterized".to_string();
+    first_candidate.path = "README.md".to_string();
+    complete(
+        &store,
+        first,
+        ReviewRunStatus::Findings,
+        vec![first_candidate],
+        2_000,
+    );
+
+    let second = begin(&store, 3_000);
+    let mut second_candidate = candidate(
+        "readme-md-readme-adr-reference-mischaracterized",
+        "fp-b",
+        ReviewSeverity::Nit,
+    );
+    second_candidate.key = "readme.md#readme-md-readme-adr-reference-mischaracterized".to_string();
+    second_candidate.path = "README.md".to_string();
+    complete(
+        &store,
+        second,
+        ReviewRunStatus::Findings,
+        vec![second_candidate],
+        4_000,
+    );
+
+    let state = store.load().expect("load");
+    assert_eq!(state.findings.len(), 1);
+    assert_eq!(
+        state.findings[0].key,
+        "readme.md#readme-adr-reference-mischaracterized"
+    );
+    assert_eq!(state.findings[0].repeat_count, 2);
+    assert_eq!(state.findings[0].status, ReviewFindingStatus::Open);
+
+    let third = begin(&store, 5_000);
+    let outcome = store
+        .complete_run(CompleteReviewRun {
+            run_id: third,
+            status: ReviewRunStatus::Findings,
+            summary: None,
+            provider: None,
+            model: None,
+            failure_kind: None,
+            failure_code: None,
+            evidence_fingerprint: None,
+            usage: Usage::default(),
+            error: None,
+            missing_evidence: Vec::new(),
+            findings: Vec::new(),
+            resolved_keys: vec![
+                "readme.md#readme-md-readme-adr-reference-mischaracterized".to_string()
+            ],
+            withdrawn_keys: Vec::new(),
+            now_ms: 6_000,
+        })
+        .expect("complete");
+    assert_eq!(outcome.changes[0].action, ReviewChangeAction::Resolved);
+    assert_eq!(
+        outcome.changes[0].key,
+        "readme.md#readme-adr-reference-mischaracterized"
+    );
+    let state = store.load().expect("load");
+    assert_eq!(state.findings[0].status, ReviewFindingStatus::Resolved);
+}
+
+#[test]
 fn a_new_occurrence_keeps_the_chain_and_its_continuation_budget() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = test_store(&temp);
