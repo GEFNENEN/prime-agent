@@ -9,9 +9,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::schema::{
-    ReviewEvidence, ReviewEvidenceKind, ReviewFindingStatus, ReviewSeverity,
-};
+use super::super::legacy::{LegacyFindingStatus, LegacyReviewState};
+use super::super::schema::{ReviewEvidence, ReviewEvidenceKind, ReviewSeverity};
 use super::super::settings::ReviewSettingsView;
 
 /// The only ledger schema version this build reads and writes.
@@ -347,15 +346,16 @@ pub fn finding_is_stale(
 
 /// Migrate one schema-1 review state into the active-only ledger.
 ///
-/// Only open findings survive. Each keeps the old chain id when present (or a
-/// fresh opaque id), gains aliases from its old identities, carries at most
-/// five current evidence entries, and records the latest turn that touched it.
+/// Only open findings survive. Each reuses the old chain id as an opaque
+/// finding id when present (or gets a fresh id), gains aliases from its old
+/// identities, carries at most five current evidence entries, and records the
+/// latest turn that touched it.
 #[must_use]
-pub fn migrate_legacy_state(state: &super::super::schema::ReviewState, now: i64) -> ReviewLedger {
+pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger {
     let mut findings = Vec::new();
     let mut used_ids = HashSet::new();
     for (index, finding) in state.findings.iter().enumerate() {
-        if finding.status != ReviewFindingStatus::Open {
+        if finding.status != LegacyFindingStatus::Open {
             continue;
         }
         let mut finding_id = finding.chain_id.trim().to_string();
@@ -390,13 +390,7 @@ pub fn migrate_legacy_state(state: &super::super::schema::ReviewState, now: i64)
             .iter()
             .filter(|run| {
                 run.source_turn_id.is_some()
-                    && (run.run_id
-                        == finding
-                            .delivery
-                            .raised_run_id
-                            .as_deref()
-                            .unwrap_or_default()
-                        || run.changes.iter().any(|change| change.key == finding.key))
+                    && run.changes.iter().any(|change| change.key == finding.key)
             })
             .max_by_key(|run| run.started_at)
             .and_then(|run| run.source_turn_id.clone());

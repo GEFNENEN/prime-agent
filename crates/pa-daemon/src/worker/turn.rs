@@ -51,8 +51,6 @@ pub(super) struct TurnRunner {
     /// `inbox_arrivals`) and the engine whose live inbox it consumes from.
     pub(super) inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals,
     pub(super) inbox_engine: Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>,
-    /// Native review (#57): turn boundaries, settle probes, and delivery.
-    pub(super) review: std::sync::Arc<crate::review::ReviewRuntime>,
     /// The active-only review ledger (#72): a batch Fix turn settles here.
     pub(crate) ledger: std::sync::Arc<crate::review::ledger::LedgerRuntime>,
 }
@@ -470,9 +468,8 @@ impl TurnRunner {
             return;
         };
         let review_fix_targets = Self::review_fix_targets(first);
-        // One stable id per run. It is stamped on the turn's transcript rows
-        // and on the review run that later audits it, so the client can match
-        // the reviewing scan to exactly one turn card.
+        // One stable id per run. The transcript rows carry it, and the
+        // automatic review pins the completed turn by it.
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
@@ -480,18 +477,6 @@ impl TurnRunner {
         // The pane reporter's run boundary (TS `agent_start`): working.
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
-        // Native review (#57): the turn boundary advances the audit fence and
-        // delivers pending advice as prefix rows of THIS user turn. The
-        // fingerprint is only worth probing while the reviewer is enabled.
-        let review_kind = Self::review_turn_kind(first);
-        let review_enabled = self.review.wants_fingerprint();
-        let review_tool_baseline = self.core.lock().unwrap().tool_use_count;
-        let review_start_fingerprint = self.review_fingerprint().await;
-        self.review
-            .turn_started(review_kind, &review_start_fingerprint, &turn_id);
-        let review_answer_chars = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let review_answer_seen = Arc::clone(&review_answer_chars);
-
         let prompt_index = {
             let core = self.core.lock().unwrap();
             core.store
@@ -811,10 +796,6 @@ impl TurnRunner {
                     }
                     // A `message` entry per row (TS's appendMessage path).
                     EngineEvent::AssistantMessage(message) => {
-                        review_answer_seen.store(
-                            crate::worker::assistant_text_chars(&message),
-                            std::sync::atomic::Ordering::SeqCst,
-                        );
                         if let Some(store) = core.store.as_mut() {
                             let _ = store.persist_entry("message", json!({ "message": message }));
                         }
@@ -1375,21 +1356,6 @@ impl TurnRunner {
             more_queued
         };
         self.push_roster_delta();
-        // Native review (#57): the settled turn's work facts classify whether
-        // it is substantive. This runs only when the reviewer was enabled at
-        // the boundary; a disabled session writes nothing.
-        if review_enabled {
-            let settle_fingerprint = self.review_fingerprint().await;
-            let final_answer_chars = review_answer_chars.load(std::sync::atomic::Ordering::SeqCst);
-            let work = self.review_turn_work(
-                review_tool_baseline,
-                &review_start_fingerprint,
-                &settle_fingerprint,
-                final_answer_chars,
-            );
-            let observation = self.review_observation().await;
-            self.review.turn_settled(work, &observation);
-        }
         // A batch-Fix turn settles its own ledger targets: a normal
         // completion awaits verification, a failure or abort returns them to
         // `open`. This runs independently of the automatic review gate.

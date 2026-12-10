@@ -247,14 +247,6 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "review_get_state", "activeSessionId": "sess"}"#,
     ),
     (
-        "review_run_now",
-        r#"{"type": "review_run_now", "activeSessionId": "sess"}"#,
-    ),
-    (
-        "review_delete_run",
-        r#"{"type": "review_delete_run", "activeSessionId": "sess", "runId": "r1"}"#,
-    ),
-    (
         "review_decide",
         r#"{"type": "review_decide", "activeSessionId": "sess", "findingId": "f1", "kind": "mark_fixed"}"#,
     ),
@@ -266,10 +258,6 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     (
         "review_update_settings",
         r#"{"type": "review_update_settings", "timeoutSeconds": 120, "defaultEnabled": true}"#,
-    ),
-    (
-        "review_update_session",
-        r#"{"type": "review_update_session", "activeSessionId": "sess", "enabled": "on", "autoContinue": true}"#,
     ),
     (
         "set_model",

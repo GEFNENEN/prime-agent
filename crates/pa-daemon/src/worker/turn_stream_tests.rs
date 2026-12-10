@@ -85,9 +85,6 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         herdr: std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default())),
         inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals::default(),
         inbox_engine: None,
-        review: std::sync::Arc::new(crate::review::ReviewRuntime::new(std::path::PathBuf::from(
-            "/tmp",
-        ))),
         ledger: std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
             std::path::PathBuf::from("/tmp"),
         )),

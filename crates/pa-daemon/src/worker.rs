@@ -51,10 +51,7 @@ mod review;
 mod turn;
 mod work_notify;
 
-pub(crate) use review::{
-    assistant_text_chars, is_reserved_review_custom_type, observe_from_core,
-    review_message_intake_error,
-};
+pub(crate) use review::{is_reserved_review_custom_type, review_message_intake_error};
 pub(crate) use work_notify::WorkNotify;
 
 use create::{active_session_id_of, worker_server_capabilities};
@@ -234,10 +231,6 @@ pub struct Worker {
     /// Whole-session replacements are one serialized critical section:
     /// the swap must move the worker onto the replacement as one unit.
     pub(crate) replacement_gate: tokio::sync::Mutex<()>,
-    /// The legacy review runtime (#57). Left unbound in this slice: the old
-    /// lifecycle, engine, and write paths are disabled until #76 removes
-    /// them. Keeping the field preserves the dormant turn hooks.
-    pub(crate) review: std::sync::Arc<crate::review::ReviewRuntime>,
     /// The active-only review ledger and its manual-audit state (#71).
     /// Rebound at create and session replacement.
     pub(crate) ledger: std::sync::Arc<crate::review::ledger::LedgerRuntime>,
@@ -447,11 +440,6 @@ impl Worker {
         // Created before the session engine: `rlm_heartbeat.*` requests
         // write the shared cron store.
         let user_bash = std::sync::Arc::new(crate::user_bash::UserBash::new());
-        // The native review runtime: unbound until a session is created. Its
-        // sink is installed after the worker is built, so the sink can clone
-        // the worker's live seams instead of duplicating them.
-        let review =
-            std::sync::Arc::new(crate::review::ReviewRuntime::new(config.agent_dir.clone()));
         let ledger = std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
             config.agent_dir.clone(),
         ));
@@ -923,7 +911,6 @@ impl Worker {
             herdr: std::sync::Arc::clone(&herdr_slot),
             inbox_arrivals: std::sync::Arc::clone(&inbox_arrivals),
             inbox_engine: agent_engine.as_ref().map(std::sync::Arc::downgrade),
-            review: std::sync::Arc::clone(&review),
             ledger: std::sync::Arc::clone(&ledger),
         };
         tokio::spawn(async move {
@@ -1051,7 +1038,6 @@ impl Worker {
             herdr_generation: std::sync::Arc::clone(&herdr_generation),
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
-            review,
             ledger,
         };
         worker

@@ -12,9 +12,9 @@ use std::time::Duration;
 use pa_core::platform::perms::create_dir_all_private;
 use pa_core::platform::LockDir;
 
-use super::super::schema::now_ms;
-use super::super::schema::{ReviewState, REVIEWS_DIR_NAME, REVIEW_STATE_FILE_NAME};
-use super::super::store::atomic_write_private;
+use super::super::fs::atomic_write_private;
+use super::super::legacy::LegacyReviewState;
+use super::super::schema::{now_ms, REVIEWS_DIR_NAME, REVIEW_STATE_FILE_NAME};
 use super::apply::{
     apply_proposal, validate_proposal_shape, ApplyOutcome, LedgerApplyPolicy, LedgerApplyProposal,
 };
@@ -128,7 +128,7 @@ impl LedgerStore {
             })?;
         match version {
             1 => {
-                let legacy: ReviewState = serde_json::from_value(value)
+                let legacy: LegacyReviewState = serde_json::from_value(value)
                     .map_err(|error| LedgerStoreError::Corrupt(error.to_string()))?;
                 if legacy.session_id != self.session_id {
                     return Err(LedgerStoreError::SessionMismatch {

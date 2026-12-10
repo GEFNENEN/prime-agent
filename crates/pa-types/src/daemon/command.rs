@@ -135,17 +135,6 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
-/// The tri-state per-session automatic-review override (#53): `inherit`
-/// follows the connection's `defaultEnabled`; `on`/`off` are explicit. Manual
-/// Review and Fix do not depend on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DaemonReviewEnable {
-    Inherit,
-    On,
-    Off,
-}
-
 /// A user's direct ledger action (#72). Both delete the finding immediately:
 /// `Mark fixed` and `Won't fix` carry no decision record, tombstone, archive,
 /// or undo.
@@ -1009,8 +998,8 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// The session's native-review projection: findings, runs, lifecycle
-    /// state, settings, and revisions (#53). Strictly read-only.
+    /// The session's review-ledger projection: findings, settings, audit
+    /// state, and revisions. Strictly read-only.
     ReviewGetState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1028,43 +1017,12 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Retired manual Review now (#49). The ledger protocol replaces it with
-    /// `review_audit_now`; the old command never writes review state.
-    ReviewRunNow {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// Retry one failed review attempt as a new linked attempt in the same
-    /// chain. The daemon revalidates the source generation, source sequence,
-    /// workspace fingerprint, and failure kind; an advanced state returns
-    /// `state_advanced` so the client offers Review current state.
-    ReviewRetryRun {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        run_id: String,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// Cancel the active review attempt and any parked review request.
-    /// Idempotent; late engine reports are fenced by their attempt.
+    /// Cancel the active ledger audit. Idempotent; a late child report is
+    /// fenced by its audit sequence.
     ReviewCancel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// Delete one failed or incomplete terminal review run from the session's
-    /// audit history. Verdict and active runs are refused.
-    ReviewDeleteRun {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        run_id: String,
         #[serde(flatten)]
         rest: JsonMap,
     },
@@ -1090,9 +1048,10 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// The connection-level reviewer settings (#52): model, timeout, output
-    /// budget, format retries, prose language, and the per-session default.
-    /// Connection-scoped, so it carries no session selector.
+    /// The connection-level reviewer settings: model, reasoning, timeout,
+    /// output budget, format retries, prose language, audit window, and the
+    /// two automatic switches. Connection-scoped, so it carries no session
+    /// selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1122,24 +1081,14 @@ pub enum DaemonCommand {
         /// Human-readable review prose language. Absent keeps the stored value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_language: Option<ReviewOutputLanguage>,
+        /// The default manual-audit window in turns; `0` is the whole session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit_window: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
         /// Whether automatic review may verify a Fix turn's target findings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verify_fixes_enabled: Option<bool>,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// The per-session review overrides (#53): tri-state automatic-review
-    /// switch and the auto-continue opt-in.
-    ReviewUpdateSession {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        enabled: Option<DaemonReviewEnable>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auto_continue: Option<bool>,
         #[serde(flatten)]
         rest: JsonMap,
     },

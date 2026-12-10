@@ -1,11 +1,11 @@
-//! Native review worker wiring (#57): command handlers, the effect sink,
-//! turn hooks, and the observation probes.
+//! Native review worker wiring: the ledger RPC handlers, the batch-Fix host
+//! turn, the automatic last-turn review, and the observation probes.
 //!
-//! The lifecycle (#56) decides; this module applies its actions. A start
-//! becomes one engine task (#55), delivery becomes one agent-only prefix row
-//! on the next user turn, and an auto-continue becomes one invisible
-//! follow-up turn. Every applied batch emits `review_state_changed` with the
-//! store revision it produced, so clients never poll.
+//! The ledger is the only review store. There is no old run/chain scheduler,
+//! no reviewer-advice delivery, no auto-continue, and no per-session review
+//! override. A manual Audit and the automatic last-turn review both commit
+//! through the ledger; a batch-Fix turn is an ordinary host turn whose marker
+//! row lists its targets.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -26,26 +26,15 @@ use crate::review::ledger::{
     combine_audit_summaries, fix_turn_message, parse_proposal, LedgerApplyPolicy,
     LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete, LedgerFinding,
     AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
-    REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
 };
 use crate::review::{
-    current_workspace_fingerprint, run_status_text, ReviewChildRequest, ReviewChildRunner,
-    ReviewChildStatus, ReviewEffectPayload, ReviewEngine, ReviewEngineConfig,
-    ReviewLifecycleAction, ReviewLifecycleEvent, ReviewModelSelection, ReviewModelSetting,
-    ReviewObservation, ReviewRunInput, ReviewRuntime, ReviewSink, ReviewTurnKind, ReviewTurnWork,
+    current_workspace_fingerprint, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus,
+    ReviewObservation,
 };
 
-/// The custom row kind of reviewer advice (agent-only, host-authored).
-pub(crate) const REVIEW_ADVICE_CUSTOM_TYPE: &str = "review_advice";
-
-/// The custom row kind of a review-started host turn: the legacy
-/// auto-continue row and the ledger batch-Fix marker share the shape, but
-/// only the Fix row is emitted today.
-pub(crate) const REVIEW_CONTINUATION_CUSTOM_TYPE: &str = "review_continuation";
-
-/// The queue key of the single parked auto-continue. Dormant until #76.
-#[allow(dead_code)]
-pub(crate) const REVIEW_CONTINUATION_QUEUE_KEY: &str = "review_auto_continue";
+/// The custom row kind of a batch-Fix host turn. It marks the turn's targets;
+/// it is not a continuation record and creates no scheduler state.
+pub(crate) const REVIEW_FIX_CUSTOM_TYPE: &str = "review_fix";
 
 /// The queue key of the one queued batch-Fix host turn.
 pub(crate) const REVIEW_FIX_QUEUE_KEY: &str = "review_fix";
@@ -55,77 +44,20 @@ pub(crate) const REVIEW_FIX_QUEUE_KEY: &str = "review_fix";
 pub(crate) fn is_reserved_review_custom_type(row: &Value) -> bool {
     matches!(
         row.get("customType").and_then(Value::as_str),
-        Some(REVIEW_ADVICE_CUSTOM_TYPE | REVIEW_CONTINUATION_CUSTOM_TYPE)
+        Some(REVIEW_FIX_CUSTOM_TYPE)
     )
 }
 
 /// The refusal text for a client-supplied review custom row.
 #[must_use]
 pub(crate) fn review_message_intake_error() -> String {
-    "Reviewer advice is daemon-authored; custom rows cannot claim its kind.".to_string()
+    "Review rows are daemon-authored; custom rows cannot claim their kind.".to_string()
 }
 
 impl Worker {
-    /// Install the runtime's effect sink. Dormant in this slice: the old
-    /// runtime is never bound, so this sink cannot write review state. #76
-    /// removes it with the rest of the old write path.
-    #[allow(dead_code)]
-    pub(crate) fn install_review_sink(&self) {
-        let runtime = Arc::downgrade(&self.review);
-        let core = Arc::clone(&self.core);
-        let events = Arc::clone(&self.events);
-        let agent_engine = self.agent_engine.clone();
-        let user_bash = Arc::clone(&self.user_bash);
-        let recovery = Arc::clone(&self.recovery);
-        let work_notify = Arc::clone(&self.work_notify);
-        let agent_dir = self.config.agent_dir.clone();
-        let sink: ReviewSink = Arc::new(move |payload| {
-            let Some(runtime) = runtime.upgrade() else {
-                return;
-            };
-            emit_review_events(&core, &events, &payload);
-            for action in &payload.actions {
-                match action {
-                    ReviewLifecycleAction::StartReview(request) => {
-                        spawn_review(
-                            &runtime,
-                            request,
-                            &core,
-                            &agent_engine,
-                            &user_bash,
-                            &agent_dir,
-                        );
-                    }
-                    ReviewLifecycleAction::Deliver(batch) => {
-                        let row = json!({
-                            "role": "custom",
-                            "customType": REVIEW_ADVICE_CUSTOM_TYPE,
-                            "content": batch.message,
-                            "display": false,
-                            "details": {
-                                "keys": batch.keys,
-                                "findingIds": batch.finding_ids,
-                            },
-                            "timestamp": crate::review::now_ms(),
-                        });
-                        core.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .pending_next_turn
-                            .push(row);
-                    }
-                    ReviewLifecycleAction::CancelActiveReview => runtime.cancel_active(),
-                }
-            }
-            if let Some(turn) = payload.continuation {
-                admit_review_continuation(&core, &recovery, &work_notify, &turn);
-            }
-        });
-        self.review.install_sink(sink);
-    }
-
     /// Rebind the active-only ledger onto the current session after create
-    /// or a session replacement. The old review runtime stays unbound: the
-    /// ledger owns manual Audit and the automatic last-turn review (#74).
+    /// or a session replacement. The ledger owns manual Audit and the
+    /// automatic last-turn review (#74).
     ///
     /// A session with no durable artifact directory stays unbound (the
     /// ledger is unavailable rather than writing somewhere else).
@@ -213,7 +145,7 @@ impl Worker {
             return response;
         }
         let window = match payload.get("window") {
-            None | Some(Value::Null) => REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
+            None | Some(Value::Null) => self.ledger.default_audit_window(),
             Some(Value::Number(number)) => {
                 match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
                     Some(window) => window,
@@ -504,24 +436,6 @@ impl Worker {
         )
     }
 
-    /// Retired old review command: the ledger protocol replaces it.
-    fn review_retired(&self, command: &'static str) -> DaemonResponse {
-        response_failure(
-            None,
-            command,
-            &format!("{command} is retired; the review ledger uses review_audit_now"),
-            None,
-        )
-    }
-
-    pub(crate) async fn handle_review_run_now(&self) -> DaemonResponse {
-        self.review_retired("review_run_now")
-    }
-
-    pub(crate) async fn handle_review_retry_run(&self, _payload: &Value) -> DaemonResponse {
-        self.review_retired("review_retry_run")
-    }
-
     /// `review_fix_in_new_turn { findingIds }`: one batch Fix host turn for
     /// the selected open findings. The turn is a normal host turn; the
     /// daemon records its settle and creates no continuation record.
@@ -648,10 +562,6 @@ impl Worker {
         }
     }
 
-    pub(crate) fn handle_review_delete_run(&self, _payload: &Value) -> DaemonResponse {
-        self.review_retired("review_delete_run")
-    }
-
     /// `review_decide { findingId, kind }`: `Mark fixed` and `Won't fix`
     /// both delete the finding immediately. No decision, tombstone, archive,
     /// or undo is written.
@@ -711,10 +621,6 @@ impl Worker {
             Err(error) => response_failure(None, "review_decide", &error.reason(), None),
         }
     }
-
-    pub(crate) fn handle_review_update_session(&self, _payload: &Value) -> DaemonResponse {
-        self.review_retired("review_update_session")
-    }
 }
 
 /// Publish one ledger revision so clients refetch instead of polling.
@@ -738,30 +644,6 @@ fn emit_ledger_state_changed(
 }
 
 impl TurnRunner {
-    /// The turn class: only a plain user prompt is `User`; injected custom,
-    /// agent-message, scheduled, and goal rows are host turns.
-    #[must_use]
-    pub(crate) fn review_turn_kind(first: &QueuedItem) -> ReviewTurnKind {
-        if first
-            .custom_message
-            .as_ref()
-            .and_then(|row| row.get("customType"))
-            .and_then(Value::as_str)
-            == Some(REVIEW_CONTINUATION_CUSTOM_TYPE)
-        {
-            return ReviewTurnKind::FixContinuation;
-        }
-        let host = first.policy == TurnPolicy::Injected
-            || first.custom_message.is_some()
-            || first.agent_message.is_some()
-            || first.queue_key.is_some();
-        if host {
-            ReviewTurnKind::HostContinuation
-        } else {
-            ReviewTurnKind::User
-        }
-    }
-
     /// The finding ids of one queued batch-Fix host turn, or `None`.
     ///
     /// The marker row carries `details.findingIds`; a turn without them is
@@ -769,7 +651,7 @@ impl TurnRunner {
     #[must_use]
     pub(crate) fn review_fix_targets(first: &QueuedItem) -> Option<Vec<String>> {
         let row = first.custom_message.as_ref()?;
-        if row.get("customType").and_then(Value::as_str) != Some(REVIEW_CONTINUATION_CUSTOM_TYPE) {
+        if row.get("customType").and_then(Value::as_str) != Some(REVIEW_FIX_CUSTOM_TYPE) {
             return None;
         }
         let ids = row
@@ -797,57 +679,6 @@ impl TurnRunner {
             Ok(None) => {}
             Err(error) => eprintln!("pa-daemon: review fix settle failed: {}", error.reason()),
         }
-    }
-
-    /// The workspace fingerprint for this turn, or an empty string when the
-    /// reviewer is unavailable, unbound, or has no model (delivery and diff
-    /// checks are then skipped). Automatic review being off does not skip it.
-    pub(crate) async fn review_fingerprint(&self) -> String {
-        if !self.review.wants_fingerprint() {
-            return String::new();
-        }
-        let cwd = self
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cwd
-            .clone();
-        current_workspace_fingerprint(Path::new(&cwd)).await
-    }
-
-    /// The settled turn's work facts for the lifecycle classifier.
-    #[must_use]
-    pub(crate) fn review_turn_work(
-        &self,
-        tool_baseline: u64,
-        start_fingerprint: &str,
-        settle_fingerprint: &str,
-        final_answer_chars: usize,
-    ) -> ReviewTurnWork {
-        let total = self
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tool_use_count;
-        let work_items = total.saturating_sub(tool_baseline);
-        let work_items = u32::try_from(work_items).unwrap_or(u32::MAX);
-        ReviewTurnWork {
-            work_items,
-            diff_changed: !start_fingerprint.is_empty()
-                && !settle_fingerprint.is_empty()
-                && start_fingerprint != settle_fingerprint,
-            final_answer_chars,
-        }
-    }
-
-    /// The observation probe on the runner: the agent engine is the weak
-    /// inbox engine the runner already holds.
-    pub(crate) async fn review_observation(&self) -> ReviewObservation {
-        let agent_engine = self
-            .inbox_engine
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        observe_from_core(&self.core, agent_engine.as_ref(), &self.user_bash).await
     }
 
     /// Start the best-effort automatic review of the turn that just settled
@@ -1110,195 +941,6 @@ fn finish_automatic_review(
     emit_ledger_state_changed(core, events, session_id, revision, generation);
 }
 
-/// Emit the batch's wire events: one state change per revision, plus the
-/// terminal run row when the batch finished one.
-#[allow(dead_code)]
-fn emit_review_events(
-    core: &Arc<Mutex<SessionCore>>,
-    events: &Arc<crate::worker::EventPump>,
-    payload: &ReviewEffectPayload,
-) {
-    emit_worker_event_with(
-        core,
-        events,
-        json!({
-            "type": "review_state_changed",
-            "sessionId": payload.session_id,
-            "revision": payload.revision,
-            "generation": payload.generation,
-            "state": payload.state,
-            "activeRunId": payload.active_run_id,
-        }),
-    );
-    for event in &payload.events {
-        if let ReviewLifecycleEvent::RunFinished { run_id, status } = event {
-            emit_worker_event_with(
-                core,
-                events,
-                json!({
-                    "type": "review_run_finished",
-                    "sessionId": payload.session_id,
-                    "runId": run_id,
-                    "status": run_status_text(*status),
-                    "revision": payload.revision,
-                }),
-            );
-        }
-    }
-}
-
-/// Spawn one review engine attempt. The plan claims the runtime's in-memory
-/// slot first, so a late report from a replaced attempt is discarded.
-#[allow(dead_code)]
-fn spawn_review(
-    runtime: &Arc<ReviewRuntime>,
-    request: &crate::review::ReviewStartRequest,
-    core: &Arc<Mutex<SessionCore>>,
-    agent_engine: &Option<Arc<crate::agent_engine::AgentSessionEngine>>,
-    user_bash: &Arc<crate::user_bash::UserBash>,
-    agent_dir: &Path,
-) {
-    let plan = match runtime.begin_attempt(request) {
-        Ok(plan) => plan,
-        Err(error) => {
-            eprintln!("pa-daemon: native review could not start: {error}");
-            let runtime = Arc::clone(runtime);
-            let core = Arc::clone(core);
-            let agent_engine = agent_engine.clone();
-            let user_bash = Arc::clone(user_bash);
-            let attempt = request.attempt;
-            tokio::spawn(async move {
-                let observation = observe_from_core(&core, agent_engine.as_ref(), &user_bash).await;
-                runtime.fail_attempt(attempt, &observation);
-            });
-            return;
-        }
-    };
-    let runtime = Arc::clone(runtime);
-    let core = Arc::clone(core);
-    let agent_engine = agent_engine.clone();
-    let user_bash = Arc::clone(user_bash);
-    let agent_dir = agent_dir.to_path_buf();
-    tokio::spawn(async move {
-        let timeline = {
-            let core = core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core.store
-                .as_ref()
-                .map_or_else(Vec::default, crate::session_store::SessionFile::messages)
-        };
-        let timeline = timeline
-            .into_iter()
-            .filter_map(|message| serde_json::from_value(message).ok())
-            .collect();
-        let selection = plan.model.as_ref().map_or_else(
-            || ReviewModelSelection {
-                provider: String::new(),
-                model: String::new(),
-                reasoning: None,
-            },
-            |model: &ReviewModelSetting| ReviewModelSelection {
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-                reasoning: model.reasoning,
-            },
-        );
-        // The lifecycle's state event is emitted before the asynchronous
-        // engine writes the run row, so a client that loads it in that window
-        // sees "running" with no source turn and no card scan. Publish one
-        // more snapshot once the run row exists.
-        let (run_started, mut run_started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let runtime_after_start = Arc::clone(&runtime);
-        tokio::spawn(async move {
-            if run_started_rx.recv().await.is_some() {
-                runtime_after_start.refresh();
-            }
-        });
-        let report = ReviewEngine::new(ReviewEngineConfig {
-            cwd: plan.binding.cwd.clone(),
-            agent_dir,
-            artifact_dir: plan.binding.artifact_dir.clone(),
-            session_id: plan.binding.session_id.clone(),
-            model: selection,
-            retry_of_run_id: plan.retry_of_run_id.clone(),
-            settings: plan.settings.clone(),
-            timeout_seconds: plan.timeout_seconds,
-            max_output_tokens: plan.max_output_tokens,
-            format_retries: plan.format_retries,
-            output_language: plan.output_language,
-            cancel: Some(plan.cancel.clone()),
-            run_started: Some(run_started),
-        })
-        .run(ReviewRunInput {
-            trigger: plan.trigger,
-            generation: plan.generation,
-            source_seq: plan.source_seq,
-            source_turn_id: plan.source_turn_id,
-            timeline,
-        })
-        .await;
-        let observation = observe_from_core(&core, agent_engine.as_ref(), &user_bash).await;
-        match report {
-            Ok(report) => runtime.complete_attempt(plan.attempt, &report, &observation),
-            Err(error) => {
-                eprintln!("pa-daemon: native review run failed: {error}");
-                runtime.fail_attempt(plan.attempt, &observation);
-            }
-        }
-    });
-}
-
-/// Admit the one auto-continue turn as an invisible follow-up row.
-#[allow(dead_code)]
-fn admit_review_continuation(
-    core: &Arc<Mutex<SessionCore>>,
-    recovery: &Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,
-    work_notify: &Arc<WorkNotify>,
-    turn: &crate::review::ReviewContinuationTurn,
-) {
-    let row = json!({
-        "role": "custom",
-        "customType": REVIEW_CONTINUATION_CUSTOM_TYPE,
-        "content": turn.message,
-        "display": false,
-        "details": {
-            "kind": turn.kind,
-            "turnId": turn.turn_id,
-            "findingIds": turn.finding_ids,
-            "findings": turn.findings,
-        },
-        "timestamp": crate::review::now_ms(),
-    });
-    {
-        let mut core = core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        core.follow_up.push_back(QueuedItem {
-            priority: QueuePriority::Background,
-            preview: None,
-            message: turn.message.clone(),
-            custom_message: Some(row),
-            agent_message: None,
-            queue_key: Some(REVIEW_CONTINUATION_QUEUE_KEY.to_string()),
-            admission_id: None,
-            images: Vec::new(),
-            done: None,
-            queue_visible: false,
-            policy: TurnPolicy::Injected,
-            forced_batch: false,
-        });
-    }
-    checkpoint_queue_recovery(
-        recovery,
-        core,
-        QueueCheckpoint::Admitted {
-            operation: "review_auto_continue",
-        },
-    );
-    work_notify.notify_waiters();
-}
-
 /// Queue the one batch-Fix host turn: an injected custom row that lists the
 /// target findings. No synthetic user message and no continuation record.
 fn admit_fix_turn(
@@ -1310,11 +952,11 @@ fn admit_fix_turn(
 ) {
     let row = json!({
         "role": "custom",
-        "customType": REVIEW_CONTINUATION_CUSTOM_TYPE,
+        "customType": REVIEW_FIX_CUSTOM_TYPE,
         "content": message,
         "display": false,
         "details": {
-            "kind": "manual",
+            "kind": "fix",
             "findingIds": findings
                 .iter()
                 .map(|finding| finding.finding_id.clone())
@@ -1410,21 +1052,5 @@ pub(crate) async fn observe_review(
         // The factory run registry is kernel-owned; a factory run never holds
         // review (see `ReviewObservation`), so it is observed as inactive.
         factory_active: false,
-    }
-}
-
-/// Character count of an assistant message's text blocks (the final answer
-/// size the lifecycle's substantive-turn classifier reads).
-#[must_use]
-pub(crate) fn assistant_text_chars(message: &Value) -> usize {
-    match message.get("content") {
-        Some(Value::String(text)) => text.chars().count(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .map(|text| text.chars().count())
-            .sum(),
-        _ => 0,
     }
 }

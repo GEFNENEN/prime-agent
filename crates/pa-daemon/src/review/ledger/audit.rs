@@ -16,9 +16,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::super::binding::ReviewBinding;
 use super::super::evidence::truncate_chars;
 use super::super::limits::{REVIEW_MAX_SUMMARY_CHARS, REVIEW_TOTAL_INPUT_CHAR_CAP};
-use super::super::runtime::ReviewBinding;
 use super::super::schema::now_ms;
 use super::super::settings::{read_connection_settings, ConnectionReviewSettings};
 use super::apply::{validate_proposal_shape, LedgerApplyPolicy, LedgerApplyProposal};
@@ -454,6 +454,16 @@ impl LedgerRuntime {
         }
     }
 
+    /// The connection's default manual-audit window. A missing or corrupt
+    /// settings file reads as the built-in default.
+    #[must_use]
+    pub fn default_audit_window(&self) -> u32 {
+        read_connection_settings(&self.agent_dir)
+            .map_or(REVIEW_AUDIT_DEFAULT_WINDOW_TURNS, |settings| {
+                settings.audit_window
+            })
+    }
+
     /// Whether the automatic-review switch is on and a reviewer model is
     /// configured. The automatic trigger checks this before reading the
     /// transcript; a corrupt settings file reads as off.
@@ -729,7 +739,7 @@ impl LedgerRuntime {
                 })
                 .collect(),
             settings: settings.view(),
-            audit_window_default: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
+            audit_window_default: settings.audit_window,
             audit: active,
             last_audit,
             can_run_now,

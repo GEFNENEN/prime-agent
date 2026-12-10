@@ -233,8 +233,6 @@ impl Worker {
         let events = self.events.clone();
         let user_bash = Arc::clone(&self.user_bash);
         let work_notify = Arc::clone(&self.work_notify);
-        let engine = self.agent_engine.clone();
-        let review = std::sync::Arc::clone(&self.review);
         let command = command.to_string();
         let agent_dir = self.config.agent_dir.clone();
         tokio::spawn(async move {
@@ -291,11 +289,6 @@ impl Worker {
             // The queue drains after the slot is released (TS
             // `_drainQueuedMessagesAfterBash`).
             work_notify.notify_one();
-            // Native review (#57): a parked manual request starts as soon as
-            // the last background work settles.
-            let observation =
-                crate::worker::observe_from_core(&core, engine.as_ref(), &user_bash).await;
-            review.quiescent(&observation);
         });
         response_success(None, "execute_bash", None)
     }
@@ -403,8 +396,6 @@ impl Worker {
         self.roster_pushes.push();
         if let Some(error) = &end.error_message {
             drop(awaited);
-            let observation = self.review_observation().await;
-            self.review.quiescent(&observation);
             return response_failure(None, "execute_bash_and_wait", error, None);
         }
         let result = BashResult {
@@ -416,9 +407,6 @@ impl Worker {
         };
         record_bash_result(&self.core, &command, &result, false);
         drop(awaited);
-        // Native review (#57): the awaited run was the last background work.
-        let observation = self.review_observation().await;
-        self.review.quiescent(&observation);
         response_success(
             None,
             "execute_bash_and_wait",

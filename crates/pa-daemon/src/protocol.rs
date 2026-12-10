@@ -102,15 +102,11 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "harness_refinements",
     "review_get_state",
     "review_audit_now",
-    "review_run_now",
-    "review_retry_run",
     "review_cancel",
-    "review_delete_run",
     "review_decide",
     "review_fix_in_new_turn",
     "review_get_settings",
     "review_update_settings",
-    "review_update_session",
     "get_resource_snapshot",
     "replace_acp_mcp_servers",
     "get_model_catalog",
@@ -366,7 +362,6 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "persistent_shells",
                 "session_content_search",
                 "factory_activity",
-                "native_review_chains",
                 "session_input_admission",
                 "prompt_admission_cancellation",
                 "owned_prompt_cancellation",
@@ -382,7 +377,6 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "agent_roster",
                 "direct_peer_transport",
                 "opencode_go_accounts",
-                "native_review",
                 "native_review_ledger",
             ]
             .iter()
@@ -950,25 +944,13 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewAuditNow {
             active_session_id, ..
         }
-        | DaemonCommand::ReviewRunNow {
-            active_session_id, ..
-        }
-        | DaemonCommand::ReviewRetryRun {
-            active_session_id, ..
-        }
         | DaemonCommand::ReviewCancel {
-            active_session_id, ..
-        }
-        | DaemonCommand::ReviewDeleteRun {
             active_session_id, ..
         }
         | DaemonCommand::ReviewDecide {
             active_session_id, ..
         }
         | DaemonCommand::ReviewFixInNewTurn {
-            active_session_id, ..
-        }
-        | DaemonCommand::ReviewUpdateSession {
             active_session_id, ..
         } => Some(active_session_id),
         DaemonCommand::ListSavedSessions {
@@ -1099,15 +1081,11 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
         DaemonCommand::ReviewAuditNow { .. } => "review_audit_now",
-        DaemonCommand::ReviewRunNow { .. } => "review_run_now",
-        DaemonCommand::ReviewRetryRun { .. } => "review_retry_run",
         DaemonCommand::ReviewCancel { .. } => "review_cancel",
-        DaemonCommand::ReviewDeleteRun { .. } => "review_delete_run",
         DaemonCommand::ReviewDecide { .. } => "review_decide",
         DaemonCommand::ReviewFixInNewTurn { .. } => "review_fix_in_new_turn",
         DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",
         DaemonCommand::ReviewUpdateSettings { .. } => "review_update_settings",
-        DaemonCommand::ReviewUpdateSession { .. } => "review_update_session",
         DaemonCommand::GetResourceSnapshot { .. } => "get_resource_snapshot",
         DaemonCommand::GetMcpConnections { .. } => "get_mcp_connections",
         DaemonCommand::SetMcpStaticToken { .. } => "set_mcp_static_token",

@@ -1,13 +1,13 @@
-//! Native review settings (#52, #53): the connection-level reviewer model,
-//! timeout, and default, plus the per-session tri-state enable override and
-//! auto-continue opt-in.
+//! Native review settings: the connection-level reviewer model, reasoning,
+//! timeout, output budget, format retries, output language, audit window, and
+//! the two automatic switches.
 //!
-//! Connection settings live daemon-side at `<agent-dir>/review-settings.json`
-//! and apply to every session on that connection; a session override lives
-//! beside its review ledger at `<artifact>/reviews/settings.json`. Both are
-//! owner-only atomic writes under a directory lock, and a corrupt or
-//! out-of-range file fails closed: review becomes unavailable, never a silent
-//! default that could run a reviewer the user did not choose.
+//! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
+//! to every session on that connection. There are no per-session review
+//! overrides and no auto-continue opt-in. The file is an owner-only atomic
+//! write under a directory lock, and a corrupt or out-of-range file fails
+//! closed: review becomes unavailable, never a silent default that could run
+//! a reviewer the user did not choose.
 
 use std::path::{Path, PathBuf};
 
@@ -17,11 +17,12 @@ use pa_types::ai::ModelThinkingLevel;
 use pa_types::daemon::{DaemonReviewModel, ReviewOutputLanguage};
 use serde::{Deserialize, Serialize};
 
+use super::ledger::REVIEW_AUDIT_DEFAULT_WINDOW_TURNS;
 use super::limits::{
     REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS,
     REVIEW_MAX_FORMAT_RETRIES, REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS,
 };
-use super::schema::{now_ms, REVIEWS_DIR_NAME};
+use super::schema::now_ms;
 
 /// The only connection-settings schema version this build reads.
 pub const REVIEW_SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -37,37 +38,13 @@ fn default_format_retries() -> u64 {
     REVIEW_DEFAULT_FORMAT_RETRIES
 }
 
-/// The per-session override file inside the session's `reviews/` directory.
-pub const REVIEW_SESSION_SETTINGS_FILE_NAME: &str = "settings.json";
+fn default_audit_window() -> u32 {
+    REVIEW_AUDIT_DEFAULT_WINDOW_TURNS
+}
 
 const LOCK_STALE_MS: u64 = 10_000;
 const LOCK_ATTEMPTS: u32 = 50;
 const LOCK_INTERVAL_MS: u64 = 20;
-
-/// The tri-state per-session enable override (#53).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewEnableOverride {
-    /// Follow the connection's `defaultEnabled`.
-    #[default]
-    Inherit,
-    /// Explicitly enable automatic review.
-    On,
-    /// Explicitly disable automatic review; manual Review remains available.
-    Off,
-}
-
-impl ReviewEnableOverride {
-    /// The effective switch: `inherit` reads the connection default.
-    #[must_use]
-    pub const fn resolve(self, default_enabled: bool) -> bool {
-        match self {
-            Self::Inherit => default_enabled,
-            Self::On => true,
-            Self::Off => false,
-        }
-    }
-}
 
 /// The connection's explicit reviewer model (#52).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +86,10 @@ pub struct ConnectionReviewSettings {
     /// evidence stay unchanged.
     #[serde(default)]
     pub output_language: ReviewOutputLanguage,
+    /// The default manual-audit window in turns. `0` audits the whole
+    /// session; `N` audits the last `N` turns.
+    #[serde(default = "default_audit_window")]
+    pub audit_window: u32,
     /// Whether every completed agent turn starts one automatic last-turn
     /// review child. Off by default; manual Audit does not depend on it.
     pub default_enabled: bool,
@@ -130,6 +111,7 @@ impl Default for ConnectionReviewSettings {
             max_output_tokens: REVIEW_DEFAULT_OUTPUT_TOKENS,
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
+            audit_window: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
             default_enabled: false,
             verify_fixes_enabled: false,
             updated_at: 0,
@@ -149,6 +131,7 @@ impl ConnectionReviewSettings {
             max_output_tokens: self.max_output_tokens,
             format_retries: self.format_retries,
             output_language: self.output_language,
+            audit_window: self.audit_window,
             default_enabled: self.default_enabled,
             verify_fixes_enabled: self.verify_fixes_enabled,
             configured: self.model.is_some(),
@@ -166,6 +149,7 @@ pub struct ReviewSettingsView {
     pub max_output_tokens: u64,
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
+    pub audit_window: u32,
     pub default_enabled: bool,
     /// Whether automatic review may verify a Fix turn's target findings.
     pub verify_fixes_enabled: bool,
@@ -183,46 +167,15 @@ pub struct ReviewSettingsUpdate {
     pub max_output_tokens: Option<u64>,
     pub format_retries: Option<u64>,
     pub output_language: Option<ReviewOutputLanguage>,
+    pub audit_window: Option<u32>,
     pub default_enabled: Option<bool>,
     pub verify_fixes_enabled: Option<bool>,
-}
-
-/// One session's review overrides (#53).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionReviewSettings {
-    pub schema_version: u32,
-    /// Automatic review override; manual Review is always available when the
-    /// reviewer is configured.
-    pub enabled: ReviewEnableOverride,
-    pub auto_continue: bool,
-    #[serde(default)]
-    pub updated_at: i64,
-}
-
-impl Default for SessionReviewSettings {
-    fn default() -> Self {
-        Self {
-            schema_version: REVIEW_SETTINGS_SCHEMA_VERSION,
-            enabled: ReviewEnableOverride::Inherit,
-            auto_continue: false,
-            updated_at: 0,
-        }
-    }
 }
 
 /// The connection-settings path (`<agent-dir>/review-settings.json`).
 #[must_use]
 pub fn connection_settings_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join(REVIEW_SETTINGS_FILE_NAME)
-}
-
-/// The session-override path (`<artifact>/reviews/settings.json`).
-#[must_use]
-pub fn session_settings_path(artifact_dir: &Path) -> PathBuf {
-    artifact_dir
-        .join(REVIEWS_DIR_NAME)
-        .join(REVIEW_SESSION_SETTINGS_FILE_NAME)
 }
 
 /// Read the connection settings; a missing file is the all-default settings.
@@ -249,30 +202,6 @@ pub fn read_connection_settings(agent_dir: &Path) -> Result<ConnectionReviewSett
     validate_format_retries(settings.format_retries)?;
     if let Some(model) = &settings.model {
         validate_model(model)?;
-    }
-    Ok(settings)
-}
-
-/// Read one session's overrides; a missing file is the defaults
-/// (`inherit` + auto-continue off).
-///
-/// # Errors
-///
-/// Returns a human-readable reason when the file cannot be read or fails the
-/// schema check.
-pub fn read_session_settings(artifact_dir: &Path) -> Result<SessionReviewSettings, String> {
-    let path = session_settings_path(artifact_dir);
-    let Some(bytes) = read_optional(&path)? else {
-        return Ok(SessionReviewSettings::default());
-    };
-    let settings: SessionReviewSettings = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("review settings {} are invalid: {error}", path.display()))?;
-    if settings.schema_version != REVIEW_SETTINGS_SCHEMA_VERSION {
-        return Err(format!(
-            "review settings {} use unsupported schema version {}",
-            path.display(),
-            settings.schema_version
-        ));
     }
     Ok(settings)
 }
@@ -305,38 +234,14 @@ pub fn update_connection_settings(
     if let Some(output_language) = update.output_language {
         settings.output_language = output_language;
     }
+    if let Some(audit_window) = update.audit_window {
+        settings.audit_window = audit_window;
+    }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;
     }
     if let Some(verify_fixes_enabled) = update.verify_fixes_enabled {
         settings.verify_fixes_enabled = verify_fixes_enabled;
-    }
-    settings.schema_version = REVIEW_SETTINGS_SCHEMA_VERSION;
-    settings.updated_at = now_ms();
-    write_settings(&path, &settings)?;
-    Ok(settings)
-}
-
-/// Apply one session-override update under the settings lock. Absent fields
-/// keep their stored value.
-///
-/// # Errors
-///
-/// Returns a human-readable reason when the file cannot be read or the atomic
-/// write fails.
-pub fn update_session_settings(
-    artifact_dir: &Path,
-    enabled: Option<ReviewEnableOverride>,
-    auto_continue: Option<bool>,
-) -> Result<SessionReviewSettings, String> {
-    let path = session_settings_path(artifact_dir);
-    let _lock = lock_settings(&path)?;
-    let mut settings = read_session_settings(artifact_dir)?;
-    if let Some(enabled) = enabled {
-        settings.enabled = enabled;
-    }
-    if let Some(auto_continue) = auto_continue {
-        settings.auto_continue = auto_continue;
     }
     settings.schema_version = REVIEW_SETTINGS_SCHEMA_VERSION;
     settings.updated_at = now_ms();
@@ -454,7 +359,7 @@ fn write_settings<T: Serialize>(path: &Path, settings: &T) -> Result<(), String>
     let mut content = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("review settings cannot be serialized: {error}"))?;
     content.push('\n');
-    super::store::atomic_write_private(path, &content).map_err(|error| {
+    super::fs::atomic_write_private(path, &content).map_err(|error| {
         format!(
             "review settings {} cannot be written: {error}",
             path.display()

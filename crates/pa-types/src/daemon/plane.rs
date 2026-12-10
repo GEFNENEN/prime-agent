@@ -57,11 +57,8 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "harness_refinements"
         | "review_get_state"
         | "review_audit_now"
-        | "review_run_now"
-        | "review_delete_run"
         | "review_decide"
         | "review_fix_in_new_turn"
-        | "review_update_session"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"
@@ -215,11 +212,8 @@ mod tests {
             "get_opencode_go_state",
             "switch_opencode_go_account",
             "review_get_state",
-            "review_run_now",
-            "review_delete_run",
             "review_decide",
             "review_fix_in_new_turn",
-            "review_update_session",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
@@ -276,12 +270,9 @@ mod tests {
             "rename",
             "prepare_update_restart",
             "commit_update_restart",
-            "review_run_now",
-            "review_delete_run",
             "review_decide",
             "review_fix_in_new_turn",
             "review_update_settings",
-            "review_update_session",
         ] {
             assert!(is_daemon_mutating_command(mutating), "{mutating}");
         }
