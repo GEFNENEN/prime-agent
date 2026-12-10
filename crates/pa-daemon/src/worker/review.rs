@@ -753,18 +753,13 @@ pub(crate) async fn observe_review(
     user_bash: &Arc<crate::user_bash::UserBash>,
 ) -> ReviewObservation {
     let (running_children, goal_continuation_armed) = if let Some(engine) = agent_engine {
-        let running = if let Some(children) = engine.children.as_ref() {
-            let snapshots = children.child_snapshots().await;
-            u32::try_from(
-                snapshots
-                    .iter()
-                    .filter(|child| child.get("status").and_then(Value::as_str) == Some("running"))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX)
-        } else {
-            0
-        };
+        // The review gate needs only "is any direct child running". Reading the
+        // lock-free active count avoids `child_snapshots`, which locks every
+        // child record: with dozens of children that walk can take seconds and
+        // it sits on the turn-settle path before the next queued prompt starts.
+        let running = engine.children.as_ref().map_or(0, |children| {
+            u32::try_from(children.active_child_count()).unwrap_or(u32::MAX)
+        });
         let armed = engine
             .goal_pending_handle()
             .is_some_and(|pending| pending.load(Ordering::SeqCst));
