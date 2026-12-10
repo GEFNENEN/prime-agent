@@ -23,9 +23,13 @@ pub const REVIEW_LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The current evidence cap per finding.
 pub const REVIEW_LEDGER_EVIDENCE_CAP: usize = 5;
 
-/// The fixed manual-audit window in turns for this slice. #73 replaces it
-/// with a free numeric setting.
-pub const REVIEW_AUDIT_WINDOW_TURNS: u32 = 5;
+/// The default manual-audit window in turns. A blank window uses this value;
+/// `0` audits the whole session and `N` audits the last `N` turns.
+pub const REVIEW_AUDIT_DEFAULT_WINDOW_TURNS: u32 = 5;
+
+/// How many selected turns one deterministic audit chunk covers. A large
+/// window is split into consecutive ranges of at most this many turns.
+pub const REVIEW_AUDIT_CHUNK_TURNS: usize = 10;
 
 /// One finding's active lifecycle state. Only `open` may start a Fix and only
 /// `awaiting_verification` may be reopened by a manual audit.
@@ -165,8 +169,17 @@ pub struct LedgerActiveAudit {
 pub struct LedgerLastAudit {
     pub trigger: String,
     pub status: String,
+    /// The requested window: `0` audited the whole session, `N` the last `N`
+    /// turns.
     pub window: u32,
     pub finished_at: i64,
+    /// How many deterministic chunks this audit planned.
+    #[serde(default)]
+    pub chunks_total: u32,
+    /// How many chunks applied before the audit ended. A partial audit keeps
+    /// these commits.
+    #[serde(default)]
+    pub chunks_completed: u32,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
@@ -188,7 +201,8 @@ pub struct LedgerSnapshot {
     pub workspace_fingerprint: Option<String>,
     pub findings: Vec<LedgerFindingView>,
     pub settings: ReviewSettingsView,
-    pub audit_window: u32,
+    /// The default window shown for a blank audit input.
+    pub audit_window_default: u32,
     #[serde(default)]
     pub audit: Option<LedgerActiveAudit>,
     #[serde(default)]
@@ -214,7 +228,7 @@ impl LedgerSnapshot {
             workspace_fingerprint: None,
             findings: Vec::new(),
             settings,
-            audit_window: REVIEW_AUDIT_WINDOW_TURNS,
+            audit_window_default: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
             audit: None,
             last_audit: None,
             can_run_now: false,

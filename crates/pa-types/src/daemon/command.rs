@@ -1018,9 +1018,9 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Manual Audit now (#71): spawn one hidden review child for the current
-    /// ledger. This slice has a fixed five-turn window; #73 adds the free
-    /// numeric window.
+    /// Manual Audit now (#71): audit one session window against the current
+    /// ledger. `window` is a free non-negative integer: `0` audits the whole
+    /// session, `N` the last `N` turns, and an absent value uses the default.
     ReviewAuditNow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

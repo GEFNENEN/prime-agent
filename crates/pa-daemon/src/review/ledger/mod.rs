@@ -24,8 +24,9 @@ pub use apply::{
     LedgerOperation,
 };
 pub use audit::{
-    audit_transcript, build_context, parse_proposal, LedgerAuditError, LedgerAuditResult,
-    LedgerAuditStart, LedgerAuditStatus, LedgerRuntime, MANUAL_AUDIT_PROMPT,
+    audit_selection, build_context, combine_audit_summaries, parse_proposal, AuditChunk,
+    AuditSelection, LedgerAuditError, LedgerAuditResult, LedgerAuditStart, LedgerAuditStatus,
+    LedgerRuntime, MANUAL_AUDIT_PROMPT,
 };
 pub use fix::{
     begin_fix, delete_finding, fix_turn_message, settle_fix, FixStart, LedgerActionError,
@@ -34,7 +35,7 @@ pub use fix::{
 pub use schema::{
     canonical_ledger_key, dedupe_evidence, finding_is_stale, migrate_legacy_state,
     LedgerActiveAudit, LedgerFinding, LedgerFindingStatus, LedgerFindingView, LedgerLastAudit,
-    LedgerSnapshot, ReviewLedger, REVIEW_AUDIT_WINDOW_TURNS, REVIEW_LEDGER_EVIDENCE_CAP,
+    LedgerSnapshot, ReviewLedger, REVIEW_AUDIT_DEFAULT_WINDOW_TURNS, REVIEW_LEDGER_EVIDENCE_CAP,
     REVIEW_LEDGER_MAX_BYTES, REVIEW_LEDGER_SCHEMA_VERSION,
 };
 pub use store::{LedgerStore, LedgerStoreError};

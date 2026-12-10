@@ -1,12 +1,14 @@
 //! The manual audit runner: prompt, context, proposal parsing, and the live
 //! per-session audit state.
 //!
-//! The audit itself is one ephemeral hidden review child (#70). The child has
-//! the normal subagent tool surface and returns one `ledger.apply` proposal as
-//! its final answer. This module only prepares the context, parses that
-//! answer, and exposes the transient active/last audit state; the worker owns
-//! the spawn and the store commit.
+//! One audit runs one ephemeral hidden review child (#70) per deterministic
+//! turn-range chunk; each child has the normal subagent tool surface and
+//! returns one `ledger.apply` proposal as its final answer. This module
+//! prepares the turn ranges and contexts, parses that answer, and exposes the
+//! transient active/last audit state; the worker owns the spawns and the
+//! per-chunk store commits.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -14,7 +16,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::super::evidence::truncate_chars;
-use super::super::limits::REVIEW_TOTAL_INPUT_CHAR_CAP;
+use super::super::limits::{REVIEW_MAX_SUMMARY_CHARS, REVIEW_TOTAL_INPUT_CHAR_CAP};
 use super::super::runtime::ReviewBinding;
 use super::super::schema::now_ms;
 use super::super::settings::{read_connection_settings, ConnectionReviewSettings};
@@ -25,7 +27,7 @@ use super::fix::{
 };
 use super::schema::{
     finding_is_stale, LedgerActiveAudit, LedgerFindingView, LedgerLastAudit, LedgerSnapshot,
-    ReviewLedger, REVIEW_AUDIT_WINDOW_TURNS,
+    ReviewLedger, REVIEW_AUDIT_CHUNK_TURNS, REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
 };
 use super::store::LedgerStore;
 
@@ -35,8 +37,10 @@ pub const MANUAL_AUDIT_PROMPT: &str = r#"You are the session review auditor for 
 Your job: find what is currently wrong with this session's work and submit the current review ledger. You are a reviewer, not the implementer.
 
 ## Scope
-- Audit the transcript window in the context below (the last turns of this session).
-- Revalidate every active finding in the ledger, even when it came from outside the window.
+- Audit the turn range named in the context below. A full-session audit covers every turn, a windowed audit covers the last N turns, and a chunked audit covers one consecutive slice of that range.
+- Triage trivial turns inside your range. A turn is trivial when it only greets, acknowledges, or reports status and changes no code, tool, file, requirement, or decision. Skip it.
+- A short turn that changes a requirement or decision is substantive. Judge the change, not the length.
+- With the full tool surface available, triage is behavioral guidance, not a hard filter. Use it to focus, not to refuse work.
 - The workspace is the session's working directory. Inspect it directly.
 - You may use every normal subagent tool: shell, git, file reads, HTTP, MCP, and issue trackers. Read GitHub issues with the normal tools when the session references them.
 - Do not modify code or files. This is behavioral guidance, not a technical sandbox. If you run a command, keep it read-only.
@@ -47,6 +51,13 @@ Your job: find what is currently wrong with this session's work and submit the c
 - The window bounds which turns are under review; it does not bound what you may read.
 - Do not raise style nits unless the session changed that file and the issue is material.
 - Skip greetings, acknowledgements, status-only turns, and turns with no code, tool, file, requirement, or decision change.
+
+## Active findings
+- The Active ledger below lists every active finding, including findings outside your turn range.
+- Revalidate each finding against the current workspace before you submit operations.
+- Delete a finding only when current evidence proves it is gone, and cite that evidence.
+- If you cannot prove a finding is gone, keep it active. Do not delete, reopen, or downgrade it on silence, suspicion, or an untouched path.
+- You may update or delete any active finding, not only one raised in your turn range.
 
 ## Apply policy: manual audit
 You may create, update, merge, delete, and reopen findings.
@@ -80,6 +91,8 @@ const EVIDENCE_EXCERPT_BRIEF_CHARS: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerAuditStatus {
     Done,
+    /// Some chunks applied and a later chunk failed. Earlier commits stay.
+    Partial,
     NothingToReview,
     InvalidProposal,
     Failed,
@@ -93,6 +106,7 @@ impl LedgerAuditStatus {
     pub const fn wire_name(self) -> &'static str {
         match self {
             Self::Done => "done",
+            Self::Partial => "partial",
             Self::NothingToReview => "nothing_to_review",
             Self::InvalidProposal => "invalid_proposal",
             Self::Failed => "failed",
@@ -108,9 +122,28 @@ pub struct LedgerAuditResult {
     pub status: LedgerAuditStatus,
     pub finished_at: i64,
     pub window: u32,
+    pub chunks_total: u32,
+    pub chunks_completed: u32,
     pub summary: Option<String>,
     pub error: Option<String>,
     pub operations: usize,
+}
+
+/// Join the completed chunks' summaries into the transient last-audit
+/// summary, capped at the run-summary limit.
+#[must_use]
+pub fn combine_audit_summaries(summaries: &[String]) -> Option<String> {
+    let joined = summaries
+        .iter()
+        .map(|summary| summary.trim())
+        .filter(|summary| !summary.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&joined, REVIEW_MAX_SUMMARY_CHARS).0)
+    }
 }
 
 impl LedgerAuditResult {
@@ -120,6 +153,8 @@ impl LedgerAuditResult {
             status: self.status.wire_name().to_string(),
             window: self.window,
             finished_at: self.finished_at,
+            chunks_total: self.chunks_total,
+            chunks_completed: self.chunks_completed,
             summary: self.summary.clone(),
             error: self.error.clone(),
             operations: self.operations,
@@ -402,6 +437,8 @@ impl LedgerRuntime {
             status: LedgerAuditStatus::NothingToReview,
             finished_at: now_ms(),
             window,
+            chunks_total: 0,
+            chunks_completed: 0,
             summary: Some("nothing to review".to_string()),
             error: None,
             operations: 0,
@@ -476,7 +513,7 @@ impl LedgerRuntime {
                 })
                 .collect(),
             settings: settings.view(),
-            audit_window: REVIEW_AUDIT_WINDOW_TURNS,
+            audit_window_default: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
             audit: active,
             last_audit,
             can_run_now,
@@ -509,16 +546,32 @@ fn message_tool_names(message: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Render the last `window` session turns (`0` means the whole session) as a
-/// compact text transcript. Only human and assistant rows are included; the
-/// child can inspect tool details in the workspace.
-#[must_use]
-pub fn audit_transcript(messages: &[Value], window: u32) -> String {
-    struct TurnBuffer {
-        id: Option<String>,
-        lines: Vec<String>,
-    }
-    let mut turns: Vec<TurnBuffer> = Vec::new();
+struct AuditTurn {
+    id: Option<String>,
+    lines: Vec<String>,
+}
+
+/// One deterministic chunk of the selected window. `index` and `count` are
+/// one-based; `first_turn`/`last_turn` are one-based session turn numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditChunk {
+    pub index: usize,
+    pub count: usize,
+    pub first_turn: usize,
+    pub last_turn: usize,
+    pub total_turns: usize,
+    pub text: String,
+}
+
+/// The requested window as consecutive turn ranges. An empty `chunks` list
+/// means the range has no reviewable turn, so the audit must submit nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditSelection {
+    pub chunks: Vec<AuditChunk>,
+}
+
+fn collect_turns(messages: &[Value]) -> Vec<AuditTurn> {
+    let mut turns: Vec<AuditTurn> = Vec::new();
     for message in messages {
         let role = message_role(message);
         if !matches!(role, "user" | "assistant") {
@@ -533,7 +586,7 @@ pub fn audit_transcript(messages: &[Value], window: u32) -> String {
                     .is_some_and(|turn| turn.id.as_deref() != Some(id))
             });
         if starts_turn {
-            turns.push(TurnBuffer {
+            turns.push(AuditTurn {
                 id: turn_id,
                 lines: Vec::new(),
             });
@@ -556,24 +609,59 @@ pub fn audit_transcript(messages: &[Value], window: u32) -> String {
                 .push(format!("[tools] {}", tools.join(", ")));
         }
     }
-    let start = if window == 0 {
-        0
-    } else {
-        turns
-            .len()
-            .saturating_sub(usize::try_from(window).unwrap_or(usize::MAX))
-    };
+    turns
+}
+
+fn render_turns(turns: &[AuditTurn], first_turn: usize, total_turns: usize) -> String {
     let mut text = String::new();
-    let total = turns.len();
-    for (offset, turn) in turns.into_iter().skip(start).enumerate() {
-        let number = start + offset + 1;
-        text.push_str(&format!("--- turn {number}/{total} ---\n"));
-        for line in turn.lines {
-            text.push_str(&line);
+    for (offset, turn) in turns.iter().enumerate() {
+        let number = first_turn + offset;
+        writeln!(text, "--- turn {number}/{total_turns} ---")
+            .expect("writing to a String cannot fail");
+        for line in &turn.lines {
+            text.push_str(line);
             text.push('\n');
         }
     }
     truncate_chars(&text, REVIEW_TOTAL_INPUT_CHAR_CAP).0
+}
+
+/// Select the last `window` session turns (`0` means the whole session) and
+/// split them into fixed-size consecutive chunks. Only human and assistant
+/// rows are included; the child can inspect tool details in the workspace.
+/// The split depends only on the turn count, so rerunning the same window
+/// produces the same ranges.
+#[must_use]
+pub fn audit_selection(messages: &[Value], window: u32) -> AuditSelection {
+    let turns = collect_turns(messages);
+    let total_turns = turns.len();
+    let start = if window == 0 {
+        0
+    } else {
+        total_turns.saturating_sub(usize::try_from(window).unwrap_or(usize::MAX))
+    };
+    let selected = &turns[start..];
+    if !selected.iter().any(|turn| !turn.lines.is_empty()) {
+        return AuditSelection { chunks: Vec::new() };
+    }
+    let count = selected.len().div_ceil(REVIEW_AUDIT_CHUNK_TURNS);
+    let chunks = selected
+        .chunks(REVIEW_AUDIT_CHUNK_TURNS)
+        .enumerate()
+        .map(|(index, slice)| {
+            let first_turn = start + index * REVIEW_AUDIT_CHUNK_TURNS + 1;
+            let last_turn = first_turn + slice.len() - 1;
+            AuditChunk {
+                index: index + 1,
+                count,
+                first_turn,
+                last_turn,
+                total_turns,
+                text: render_turns(slice, first_turn, total_turns),
+            }
+        })
+        .collect();
+    AuditSelection { chunks }
 }
 
 fn ledger_brief(ledger: &ReviewLedger) -> String {
@@ -617,22 +705,37 @@ fn ledger_brief(ledger: &ReviewLedger) -> String {
 }
 
 /// Build the child's context: the audit header, the active ledger brief, and
-/// the transcript window.
+/// the chunk's transcript. Every chunk receives the whole active ledger, so
+/// findings outside the chunk can be revalidated against the workspace.
 #[must_use]
 pub fn build_context(
     ledger: &ReviewLedger,
-    transcript: &str,
     cwd: &Path,
     fingerprint: &str,
     window: u32,
+    chunk: &AuditChunk,
 ) -> String {
+    let scope = if window == 0 {
+        format!("full session ({} turns)", chunk.total_turns)
+    } else {
+        format!(
+            "last {window} session turns ({} turns in session)",
+            chunk.total_turns
+        )
+    };
     format!(
-        "## Audit context\n\n- trigger: manual\n- baseRevision: {}\n- audit window: last {window} session turns\n- apply policy: manual_audit\n- workspace: {}\n- workspace fingerprint: {}\n\n### Active ledger\n\n```json\n{}\n```\n\n### Transcript window\n\n{}\n",
+        "## Audit context\n\n- trigger: manual\n- baseRevision: {}\n- audit window: {}\n- audit range: turns {}-{} of {}\n- audit chunk: {} of {}\n- apply policy: manual_audit\n- workspace: {}\n- workspace fingerprint: {}\n\n### Active ledger\n\n```json\n{}\n```\n\n### Transcript window\n\n{}\n",
         ledger.revision,
+        scope,
+        chunk.first_turn,
+        chunk.last_turn,
+        chunk.total_turns,
+        chunk.index,
+        chunk.count,
         cwd.display(),
         fingerprint,
         ledger_brief(ledger),
-        transcript,
+        chunk.text,
     )
 }
 

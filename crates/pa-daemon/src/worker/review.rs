@@ -22,9 +22,9 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
-    audit_transcript, build_context, fix_turn_message, parse_proposal, LedgerApplyPolicy,
-    LedgerAuditResult, LedgerAuditStatus, LedgerDelete, LedgerFinding, MANUAL_AUDIT_PROMPT,
-    REVIEW_AUDIT_WINDOW_TURNS,
+    audit_selection, build_context, combine_audit_summaries, fix_turn_message, parse_proposal,
+    LedgerApplyPolicy, LedgerAuditResult, LedgerAuditStatus, LedgerDelete, LedgerFinding,
+    MANUAL_AUDIT_PROMPT, REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
 };
 use crate::review::{
     current_workspace_fingerprint, run_status_text, ReviewChildRequest, ReviewChildRunner,
@@ -200,27 +200,40 @@ impl Worker {
         response_success(None, "review_get_state", Some(json!({ "state": snapshot })))
     }
 
-    /// `review_audit_now`: spawn one hidden review child for the fixed
-    /// five-turn window. The child's final answer is one `ledger.apply`
-    /// proposal; this handler applies it atomically in the background.
+    /// `review_audit_now`: audit a free non-negative window. `0` means the
+    /// whole session, `N > 0` the last `N` turns, and a missing window uses
+    /// the default. The selected turns are split into deterministic ranges;
+    /// one hidden review child runs per chunk and each valid `ledger.apply`
+    /// proposal commits atomically. A later chunk failure keeps earlier
+    /// commits and reports a partial audit.
     pub(crate) async fn handle_review_audit_now(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_audit_now") {
             return response;
         }
-        if let Some(value) = payload.get("window") {
-            let supported =
-                value.is_null() || value.as_u64() == Some(u64::from(REVIEW_AUDIT_WINDOW_TURNS));
-            if !supported {
+        let window = match payload.get("window") {
+            None | Some(Value::Null) => REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
+            Some(Value::Number(number)) => {
+                match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
+                    Some(window) => window,
+                    None => {
+                        return response_failure(
+                            None,
+                            "review_audit_now",
+                            "review_audit_now window must be a non-negative integer",
+                            None,
+                        )
+                    }
+                }
+            }
+            Some(_) => {
                 return response_failure(
                     None,
                     "review_audit_now",
-                    &format!(
-                        "review_audit_now uses the fixed {REVIEW_AUDIT_WINDOW_TURNS}-turn window in this slice"
-                    ),
+                    "review_audit_now window must be a non-negative integer",
                     None,
-                );
+                )
             }
-        }
+        };
         if let Some(reason) = self.ledger.unavailable_reason() {
             return response_failure(None, "review_audit_now", &reason, None);
         }
@@ -268,9 +281,8 @@ impl Worker {
                 .map_or_else(Vec::default, crate::session_store::SessionFile::messages);
             (core.cwd.clone(), messages)
         };
-        let window = REVIEW_AUDIT_WINDOW_TURNS;
-        let transcript = audit_transcript(&messages, window);
-        if transcript.trim().is_empty() {
+        let selection = audit_selection(&messages, window);
+        if selection.chunks.is_empty() {
             self.ledger.mark_nothing_to_review(window);
             let snapshot = self.ledger.snapshot(Path::new(&cwd), "");
             emit_ledger_state_changed(
@@ -299,141 +311,160 @@ impl Worker {
             );
         };
         let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
-        let start = match self.ledger.begin(window, fingerprint.clone()) {
+        let start = match self.ledger.begin(window, fingerprint) {
             Ok(start) => start,
             Err(error) => {
                 return response_failure(None, "review_audit_now", &error.reason(), None);
             }
         };
-        let context = build_context(
-            &start.ledger,
-            &transcript,
-            Path::new(&cwd),
-            &fingerprint,
-            window,
-        );
-        let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context).with_timeout(
-            std::time::Duration::from_secs(start.settings.timeout_seconds.max(30)),
-        );
-        request.model = start.model_selector();
-        request.thinking = start.thinking();
-        request.cwd = Some(cwd);
-        let runner = ReviewChildRunner::new(children);
-        let ledger = Arc::clone(&self.ledger);
+        let chunks = selection.chunks;
+        let chunks_total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+        let runtime = Arc::clone(&self.ledger);
         let core = Arc::clone(&self.core);
         let events = Arc::clone(&self.events);
-        let cancel = start.cancel.clone();
         tokio::spawn(async move {
-            let outcome = runner.run(request, cancel).await;
-            let (result, revision, generation) = match outcome {
-                Ok(outcome) => match outcome.status {
-                    ReviewChildStatus::Completed => match outcome.answer {
-                        Some(answer) => match parse_proposal(&answer) {
-                            Ok(proposal) => {
-                                match start.store.apply(
-                                    &proposal,
-                                    LedgerApplyPolicy::ManualAudit,
-                                    &start.fingerprint,
-                                ) {
-                                    Ok(applied) => {
-                                        let revision = applied.revision;
-                                        let result = LedgerAuditResult {
-                                            status: LedgerAuditStatus::Done,
-                                            finished_at: crate::review::now_ms(),
-                                            window: start.window,
-                                            summary: applied.summary.clone(),
-                                            error: None,
-                                            operations: applied.operations,
-                                        };
-                                        (result, revision, start.ledger.generation)
-                                    }
-                                    Err(error) => {
-                                        let result = LedgerAuditResult {
-                                            status: LedgerAuditStatus::InvalidProposal,
-                                            finished_at: crate::review::now_ms(),
-                                            window: start.window,
-                                            summary: proposal.summary.clone(),
-                                            error: Some(error.reason()),
-                                            operations: 0,
-                                        };
-                                        (result, start.ledger.revision, start.ledger.generation)
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let result = LedgerAuditResult {
-                                    status: LedgerAuditStatus::InvalidProposal,
-                                    finished_at: crate::review::now_ms(),
-                                    window: start.window,
-                                    summary: None,
-                                    error: Some(error),
-                                    operations: 0,
-                                };
-                                (result, start.ledger.revision, start.ledger.generation)
-                            }
-                        },
-                        None => {
-                            let result = LedgerAuditResult {
-                                status: LedgerAuditStatus::Failed,
-                                finished_at: crate::review::now_ms(),
-                                window: start.window,
-                                summary: None,
-                                error: Some(
-                                    "the review child ended without a final answer".to_string(),
-                                ),
-                                operations: 0,
-                            };
-                            (result, start.ledger.revision, start.ledger.generation)
-                        }
-                    },
-                    ReviewChildStatus::Cancelled => {
-                        let result = LedgerAuditResult {
-                            status: LedgerAuditStatus::Cancelled,
-                            finished_at: crate::review::now_ms(),
-                            window: start.window,
-                            summary: None,
-                            error: outcome.error,
-                            operations: 0,
-                        };
-                        (result, start.ledger.revision, start.ledger.generation)
-                    }
-                    ReviewChildStatus::TimedOut => {
-                        let result = LedgerAuditResult {
-                            status: LedgerAuditStatus::TimedOut,
-                            finished_at: crate::review::now_ms(),
-                            window: start.window,
-                            summary: None,
-                            error: outcome.error,
-                            operations: 0,
-                        };
-                        (result, start.ledger.revision, start.ledger.generation)
-                    }
-                    ReviewChildStatus::Failed => {
-                        let result = LedgerAuditResult {
-                            status: LedgerAuditStatus::Failed,
-                            finished_at: crate::review::now_ms(),
-                            window: start.window,
-                            summary: None,
-                            error: outcome.error,
-                            operations: 0,
-                        };
-                        (result, start.ledger.revision, start.ledger.generation)
-                    }
-                },
-                Err(error) => {
-                    let result = LedgerAuditResult {
-                        status: LedgerAuditStatus::Failed,
-                        finished_at: crate::review::now_ms(),
-                        window: start.window,
-                        summary: None,
-                        error: Some(format!("the review child could not run: {error}")),
-                        operations: 0,
-                    };
-                    (result, start.ledger.revision, start.ledger.generation)
-                }
-            };
+            let runner = ReviewChildRunner::new(children);
             let session_id = start.store.session_id().to_string();
-            ledger.finish(start.seq, result);
+            let mut current = start.ledger.clone();
+            let generation = current.generation;
+            let mut revision = current.revision;
+            let mut operations = 0usize;
+            let mut chunks_completed = 0u32;
+            let mut summaries: Vec<String> = Vec::new();
+            let mut failure: Option<(LedgerAuditStatus, String)> = None;
+            for chunk in chunks {
+                let context = build_context(
+                    &current,
+                    Path::new(&cwd),
+                    &start.fingerprint,
+                    window,
+                    &chunk,
+                );
+                let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context)
+                    .with_timeout(std::time::Duration::from_secs(
+                        start.settings.timeout_seconds.max(30),
+                    ));
+                request.model = start.model_selector();
+                request.thinking = start.thinking();
+                request.cwd = Some(cwd.clone());
+                let outcome = match runner.run(request, start.cancel.clone()).await {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        failure = Some((
+                            LedgerAuditStatus::Failed,
+                            format!(
+                                "chunk {}/{} could not run: {error}",
+                                chunk.index, chunks_total
+                            ),
+                        ));
+                        break;
+                    }
+                };
+                if outcome.status != ReviewChildStatus::Completed {
+                    let status = match outcome.status {
+                        ReviewChildStatus::Cancelled => LedgerAuditStatus::Cancelled,
+                        ReviewChildStatus::TimedOut => LedgerAuditStatus::TimedOut,
+                        ReviewChildStatus::Failed => LedgerAuditStatus::Failed,
+                        ReviewChildStatus::Completed => {
+                            unreachable!("completed children are handled above")
+                        }
+                    };
+                    let error = outcome.error.unwrap_or_else(|| {
+                        format!(
+                            "chunk {}/{} ended without a reason",
+                            chunk.index, chunks_total
+                        )
+                    });
+                    failure = Some((
+                        status,
+                        format!("chunk {}/{}: {error}", chunk.index, chunks_total),
+                    ));
+                    break;
+                }
+                let Some(answer) = outcome.answer else {
+                    failure = Some((
+                        LedgerAuditStatus::Failed,
+                        format!(
+                            "chunk {}/{} ended without a final answer",
+                            chunk.index, chunks_total
+                        ),
+                    ));
+                    break;
+                };
+                let proposal = match parse_proposal(&answer) {
+                    Ok(proposal) => proposal,
+                    Err(error) => {
+                        failure = Some((
+                            LedgerAuditStatus::InvalidProposal,
+                            format!("chunk {}/{}: {error}", chunk.index, chunks_total),
+                        ));
+                        break;
+                    }
+                };
+                match start.store.apply(
+                    &proposal,
+                    LedgerApplyPolicy::ManualAudit,
+                    &start.fingerprint,
+                ) {
+                    Ok(applied) => {
+                        revision = applied.revision;
+                        operations += applied.operations;
+                        if let Some(summary) = applied.summary {
+                            summaries.push(summary);
+                        }
+                        chunks_completed = chunks_completed.saturating_add(1);
+                        emit_ledger_state_changed(
+                            &core,
+                            &events,
+                            &session_id,
+                            revision,
+                            generation,
+                        );
+                        match start.store.load() {
+                            Ok(next) => current = next,
+                            Err(error) => {
+                                failure = Some((
+                                    LedgerAuditStatus::Failed,
+                                    format!(
+                                        "chunk {}/{} applied but the ledger could not be reloaded: {}",
+                                        chunk.index,
+                                        chunks_total,
+                                        error.reason()
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some((
+                            LedgerAuditStatus::InvalidProposal,
+                            format!("chunk {}/{}: {}", chunk.index, chunks_total, error.reason()),
+                        ));
+                        break;
+                    }
+                }
+            }
+            let status = match &failure {
+                None => LedgerAuditStatus::Done,
+                Some((status, _))
+                    if chunks_completed == 0 || *status == LedgerAuditStatus::Cancelled =>
+                {
+                    *status
+                }
+                Some(_) => LedgerAuditStatus::Partial,
+            };
+            let result = LedgerAuditResult {
+                status,
+                finished_at: crate::review::now_ms(),
+                window,
+                chunks_total,
+                chunks_completed,
+                summary: combine_audit_summaries(&summaries),
+                error: failure.map(|(_, error)| error),
+                operations,
+            };
+            runtime.finish(start.seq, result);
             emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
         });
         response_success(
