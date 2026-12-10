@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +72,10 @@ pub struct ReviewEngineConfig {
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
     pub cancel: Option<CancellationToken>,
+    /// Fires after the run row is written. The worker uses it to publish the
+    /// active run's source turn because the lifecycle event is emitted before
+    /// the run exists.
+    pub run_started: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl ReviewEngineConfig {
@@ -161,6 +166,9 @@ impl ReviewEngine {
                 .await
                 .map_err(|error| ReviewEngineError::Task(error.to_string()))??
         };
+        if let Some(started) = &self.config.run_started {
+            let _ = started.send(());
+        }
         let (provider, model, outcome) =
             match resolve_review_model(&self.config.agent_dir, &self.config.model).await {
                 Ok(resolved) => {

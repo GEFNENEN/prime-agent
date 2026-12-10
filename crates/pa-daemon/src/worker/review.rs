@@ -631,6 +631,17 @@ fn spawn_review(
                 reasoning: model.reasoning,
             },
         );
+        // The lifecycle's state event is emitted before the asynchronous
+        // engine writes the run row, so a client that loads it in that window
+        // sees "running" with no source turn and no card scan. Publish one
+        // more snapshot once the run row exists.
+        let (run_started, mut run_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime_after_start = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            if run_started_rx.recv().await.is_some() {
+                runtime_after_start.refresh();
+            }
+        });
         let report = ReviewEngine::new(ReviewEngineConfig {
             cwd: plan.binding.cwd.clone(),
             agent_dir,
@@ -644,6 +655,7 @@ fn spawn_review(
             format_retries: plan.format_retries,
             output_language: plan.output_language,
             cancel: Some(plan.cancel.clone()),
+            run_started: Some(run_started),
         })
         .run(ReviewRunInput {
             trigger: plan.trigger,

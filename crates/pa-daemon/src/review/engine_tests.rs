@@ -197,6 +197,7 @@ fn timeout_is_clamped_to_the_supported_range() {
         format_retries: 1,
         output_language: Default::default(),
         cancel: None,
+        run_started: None,
     };
     assert_eq!(config.timeout(), Duration::from_secs(60));
     config.timeout_seconds = 10_000;
@@ -225,6 +226,7 @@ async fn invalid_model_records_an_unavailable_run() {
         format_retries: 1,
         output_language: Default::default(),
         cancel: None,
+        run_started: None,
     };
     let report = ReviewEngine::new(config)
         .run(ReviewRunInput {
