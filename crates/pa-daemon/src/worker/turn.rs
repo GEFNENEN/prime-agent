@@ -1471,9 +1471,15 @@ impl TurnRunner {
                 let _ = done.send(result.clone());
             }
         }
-        // An opt-in automatic review of this completed turn (#74). The
-        // settle only spawns; queued input skips it.
-        self.start_automatic_review(review_turn_completed, more_queued, &review_turn_id);
+        // An opt-in automatic review of this completed turn (#74), or the
+        // target-only verification of a completed Fix turn (#75). The settle
+        // only spawns; queued input skips it.
+        self.start_automatic_review(
+            review_turn_completed,
+            more_queued,
+            &review_turn_id,
+            review_fix_targets,
+        );
         // The compact-trigger round services off the settle as a
         // background task: the queued next prompt's admission never waits
         // on it. The round is the refinement child's spawn — fire-and-wake;

@@ -102,11 +102,13 @@ pub enum LedgerOperation {
 }
 
 /// The authority a proposal runs under. A manual audit may curate the whole
-/// ledger; the automatic last-turn review may only add or refresh findings.
+/// ledger; the automatic last-turn review may only add or refresh findings;
+/// automatic Fix verification may only close or reopen the Fix turn's targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerApplyPolicy {
     ManualAudit,
     AutomaticReview,
+    FixVerification,
 }
 
 impl LedgerApplyPolicy {
@@ -116,12 +118,14 @@ impl LedgerApplyPolicy {
         match self {
             Self::ManualAudit => "manual_audit",
             Self::AutomaticReview => "automatic_review",
+            Self::FixVerification => "fix_verification",
         }
     }
 
     /// Whether this policy may submit `operation`. Automatic review is
     /// create/update only: it cannot merge, delete, close, reopen, or change
-    /// a finding's status.
+    /// a finding's status. Fix verification may only delete or reopen, and
+    /// only for the target ids supplied by the Fix turn.
     #[must_use]
     pub const fn allows(self, operation: &LedgerOperation) -> bool {
         match self {
@@ -130,6 +134,34 @@ impl LedgerApplyPolicy {
                 operation,
                 LedgerOperation::Create { .. } | LedgerOperation::Update { .. }
             ),
+            Self::FixVerification => matches!(
+                operation,
+                LedgerOperation::Delete { .. } | LedgerOperation::Reopen { .. }
+            ),
+        }
+    }
+
+    /// Why this policy rejects an operation it does not allow.
+    #[must_use]
+    pub const fn disallowed_reason(self) -> &'static str {
+        match self {
+            Self::ManualAudit => "manual audit allows every operation",
+            Self::AutomaticReview => "automatic review may only create and update findings",
+            Self::FixVerification => {
+                "fix verification may only delete or reopen the Fix turn's target findings"
+            }
+        }
+    }
+
+    /// The finding id an operation addresses, when it names one.
+    #[must_use]
+    fn operation_finding_id(operation: &LedgerOperation) -> Option<&str> {
+        match operation {
+            LedgerOperation::Create { .. } => None,
+            LedgerOperation::Update { finding_id, .. }
+            | LedgerOperation::Delete { finding_id, .. }
+            | LedgerOperation::Reopen { finding_id, .. } => Some(finding_id),
+            LedgerOperation::Merge { .. } => None,
         }
     }
 
@@ -573,6 +605,11 @@ fn apply_operation(
 
 /// Validate and apply one proposal to a ledger clone.
 ///
+/// `targets` carries the Fix turn's finding ids for
+/// [`LedgerApplyPolicy::FixVerification`] and is `None` for every other
+/// policy. A verification operation naming an id outside the target list is
+/// rejected.
+///
 /// # Errors
 ///
 /// Returns a human-readable validation error. The caller must not commit the
@@ -581,6 +618,7 @@ pub fn apply_proposal(
     ledger: &ReviewLedger,
     proposal: &LedgerApplyProposal,
     policy: LedgerApplyPolicy,
+    targets: Option<&[String]>,
     workspace_fingerprint: &str,
     now: i64,
 ) -> Result<(ReviewLedger, ApplyOutcome), String> {
@@ -625,10 +663,29 @@ pub fn apply_proposal(
     for operation in &proposal.operations {
         if !policy.allows(operation) {
             return Err(format!(
-                "{}: {} is not allowed; automatic review may only create and update findings",
+                "{}: {} is not allowed; {}",
                 policy.name(),
-                LedgerApplyPolicy::operation_name(operation)
+                LedgerApplyPolicy::operation_name(operation),
+                policy.disallowed_reason()
             ));
+        }
+        if policy == LedgerApplyPolicy::FixVerification {
+            let finding_id =
+                LedgerApplyPolicy::operation_finding_id(operation).ok_or_else(|| {
+                    format!(
+                        "{}: {} does not name one target finding",
+                        policy.name(),
+                        LedgerApplyPolicy::operation_name(operation)
+                    )
+                })?;
+            let is_target = targets
+                .is_some_and(|targets| targets.iter().any(|target| target.as_str() == finding_id));
+            if !is_target {
+                return Err(format!(
+                    "{}: finding {finding_id} is not a target of this Fix turn",
+                    policy.name()
+                ));
+            }
         }
         apply_operation(&mut next, &mut context, operation.clone())
             .map_err(|error| format!("{}: {error}", policy.name()))?;

@@ -22,9 +22,10 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
-    audit_selection, audit_turn_selection, build_context, combine_audit_summaries,
-    fix_turn_message, parse_proposal, LedgerApplyPolicy, LedgerAuditResult, LedgerAuditStatus,
-    LedgerAuditTrigger, LedgerDelete, LedgerFinding, AUTOMATIC_REVIEW_PROMPT, MANUAL_AUDIT_PROMPT,
+    audit_selection, audit_turn_selection, build_context, build_fix_verification_context,
+    combine_audit_summaries, fix_turn_message, parse_proposal, LedgerApplyPolicy,
+    LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete, LedgerFinding,
+    AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
     REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
 };
 use crate::review::{
@@ -416,6 +417,7 @@ impl Worker {
                 match start.store.apply(
                     &proposal,
                     LedgerApplyPolicy::ManualAudit,
+                    None,
                     &start.fingerprint,
                 ) {
                     Ok(applied) => {
@@ -851,8 +853,17 @@ impl TurnRunner {
     /// Start the best-effort automatic review of the turn that just settled
     /// (#74). The settle path only spawns: the switch, the transcript, and
     /// the child all run off it. A queued next turn or a shutdown skips the
-    /// run; there is no pending queue.
-    pub(crate) fn start_automatic_review(&self, completed: bool, more_queued: bool, turn_id: &str) {
+    /// run; there is no pending queue. `fix_targets` are the batch-Fix target
+    /// ids when the settled turn is a Fix turn; with the separate verification
+    /// switch on, that review verifies those targets instead of reviewing the
+    /// turn for new findings (#75).
+    pub(crate) fn start_automatic_review(
+        &self,
+        completed: bool,
+        more_queued: bool,
+        turn_id: &str,
+        fix_targets: Option<Vec<String>>,
+    ) {
         if !completed || more_queued {
             return;
         }
@@ -882,14 +893,17 @@ impl TurnRunner {
             agent_engine,
             children,
             turn_id.to_string(),
+            fix_targets,
         ));
     }
 }
 
 /// The automatic last-turn review body: read the switch, pin the completed
 /// turn by id, claim the one slot, run one hidden child, and commit its
-/// create/update-only proposal. Every skip is silent: automatic review is
-/// best-effort and never queues or retries.
+/// proposal. A normal review may only create/update findings; a Fix turn with
+/// the verification switch on may only delete or reopen that turn's targets.
+/// Every skip is silent: automatic review is best-effort and never queues or
+/// retries.
 async fn run_automatic_review(
     ledger: Arc<crate::review::ledger::LedgerRuntime>,
     core: Arc<Mutex<SessionCore>>,
@@ -898,10 +912,14 @@ async fn run_automatic_review(
     agent_engine: Arc<crate::agent_engine::AgentSessionEngine>,
     children: Arc<crate::rlm_children::SupervisorChildSessions>,
     turn_id: String,
+    fix_targets: Option<Vec<String>>,
 ) {
     if !ledger.automatic_review_ready() {
         return;
     }
+    let verification_targets = fix_targets
+        .filter(|targets| !targets.is_empty())
+        .filter(|_| ledger.fix_verification_ready());
     let (cwd, messages) = {
         let core = core
             .lock()
@@ -934,15 +952,31 @@ async fn run_automatic_review(
     let session_id = start.store.session_id().to_string();
     let generation = start.ledger.generation;
     let mut revision = start.ledger.revision;
-    let context = build_context(
-        &start.ledger,
-        Path::new(&cwd),
-        &start.fingerprint,
-        LedgerAuditTrigger::Automatic,
-        1,
-        &chunk,
-    );
-    let mut request = ReviewChildRequest::new(AUTOMATIC_REVIEW_PROMPT, context).with_timeout(
+    let verification = verification_targets.as_deref();
+    let (prompt, context) = match verification {
+        Some(targets) => (
+            FIX_VERIFICATION_PROMPT,
+            build_fix_verification_context(
+                &start.ledger,
+                Path::new(&cwd),
+                &start.fingerprint,
+                &chunk,
+                targets,
+            ),
+        ),
+        None => (
+            AUTOMATIC_REVIEW_PROMPT,
+            build_context(
+                &start.ledger,
+                Path::new(&cwd),
+                &start.fingerprint,
+                LedgerAuditTrigger::Automatic,
+                1,
+                &chunk,
+            ),
+        ),
+    };
+    let mut request = ReviewChildRequest::new(prompt, context).with_timeout(
         std::time::Duration::from_secs(start.settings.timeout_seconds.max(30)),
     );
     request.model = start.model_selector();
@@ -983,35 +1017,49 @@ async fn run_automatic_review(
                 if start.cancel.is_cancelled() {
                     result.status = LedgerAuditStatus::Cancelled;
                     result.error = Some("review child cancelled".to_string());
+                } else if verification.is_some() && !ledger.fix_verification_ready() {
+                    // A switch turned off while the child ran must not delete
+                    // or reopen anything; the targets stay awaiting.
+                    result.status = LedgerAuditStatus::Cancelled;
+                    result.error = Some("automatic fix verification was disabled".to_string());
                 } else {
                     match parse_proposal(&answer) {
-                        Ok(proposal) => match start.store.apply(
-                            &proposal,
-                            LedgerApplyPolicy::AutomaticReview,
-                            &start.fingerprint,
-                        ) {
-                            Ok(applied) => {
-                                revision = applied.revision;
-                                result.status = LedgerAuditStatus::Done;
-                                result.operations = applied.operations;
-                                result.chunks_completed = 1;
-                                let summaries = applied.summary.iter().cloned().collect::<Vec<_>>();
-                                result.summary = combine_audit_summaries(&summaries);
-                                if applied.applied {
-                                    emit_ledger_state_changed(
-                                        &core,
-                                        &events,
-                                        &session_id,
-                                        revision,
-                                        generation,
-                                    );
+                        Ok(proposal) => {
+                            let policy = if verification.is_some() {
+                                LedgerApplyPolicy::FixVerification
+                            } else {
+                                LedgerApplyPolicy::AutomaticReview
+                            };
+                            match start.store.apply(
+                                &proposal,
+                                policy,
+                                verification,
+                                &start.fingerprint,
+                            ) {
+                                Ok(applied) => {
+                                    revision = applied.revision;
+                                    result.status = LedgerAuditStatus::Done;
+                                    result.operations = applied.operations;
+                                    result.chunks_completed = 1;
+                                    let summaries =
+                                        applied.summary.iter().cloned().collect::<Vec<_>>();
+                                    result.summary = combine_audit_summaries(&summaries);
+                                    if applied.applied {
+                                        emit_ledger_state_changed(
+                                            &core,
+                                            &events,
+                                            &session_id,
+                                            revision,
+                                            generation,
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    result.status = LedgerAuditStatus::InvalidProposal;
+                                    result.error = Some(error.reason());
                                 }
                             }
-                            Err(error) => {
-                                result.status = LedgerAuditStatus::InvalidProposal;
-                                result.error = Some(error.reason());
-                            }
-                        },
+                        }
                         Err(error) => {
                             result.status = LedgerAuditStatus::InvalidProposal;
                             result.error = Some(error);

@@ -191,6 +191,7 @@ impl LedgerStore {
         &self,
         proposal: &LedgerApplyProposal,
         policy: LedgerApplyPolicy,
+        targets: Option<&[String]>,
         workspace_fingerprint: &str,
     ) -> Result<ApplyOutcome, LedgerStoreError> {
         validate_proposal_shape(proposal).map_err(LedgerStoreError::Invalid)?;
@@ -210,9 +211,15 @@ impl LedgerStore {
             });
         }
         self.update(|ledger| {
-            let (next, outcome) =
-                apply_proposal(ledger, proposal, policy, workspace_fingerprint, now_ms())
-                    .map_err(LedgerStoreError::Invalid)?;
+            let (next, outcome) = apply_proposal(
+                ledger,
+                proposal,
+                policy,
+                targets,
+                workspace_fingerprint,
+                now_ms(),
+            )
+            .map_err(LedgerStoreError::Invalid)?;
             *ledger = next;
             Ok(outcome)
         })

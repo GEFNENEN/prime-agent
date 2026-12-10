@@ -12,7 +12,10 @@
 //! A batch Fix is one normal host turn: selected open findings move to
 //! `fixing`, the turn settles them to `awaiting_verification`, and a failure
 //! or abort returns them to `open`. `Mark fixed` and `Won't fix` delete the
-//! row immediately with no decision, tombstone, archive, or undo.
+//! row immediately with no decision, tombstone, archive, or undo. With the
+//! separate automatic Fix-verification switch on, that Fix turn's automatic
+//! review may delete a proven-fixed target or reopen a still-present one; an
+//! inconclusive target stays `awaiting_verification` for manual Audit.
 
 mod apply;
 mod audit;
@@ -25,10 +28,10 @@ pub use apply::{
     LedgerOperation,
 };
 pub use audit::{
-    audit_selection, audit_turn_selection, build_context, combine_audit_summaries, parse_proposal,
-    AuditChunk, AuditSelection, LedgerAuditError, LedgerAuditResult, LedgerAuditStart,
-    LedgerAuditStatus, LedgerAuditTrigger, LedgerRuntime, AUTOMATIC_REVIEW_PROMPT,
-    MANUAL_AUDIT_PROMPT,
+    audit_selection, audit_turn_selection, build_context, build_fix_verification_context,
+    combine_audit_summaries, parse_proposal, AuditChunk, AuditSelection, LedgerAuditError,
+    LedgerAuditResult, LedgerAuditStart, LedgerAuditStatus, LedgerAuditTrigger, LedgerRuntime,
+    AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
 };
 pub use fix::{
     begin_fix, delete_finding, fix_turn_message, settle_fix, FixStart, LedgerActionError,

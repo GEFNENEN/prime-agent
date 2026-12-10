@@ -112,6 +112,11 @@ pub struct ConnectionReviewSettings {
     /// Whether every completed agent turn starts one automatic last-turn
     /// review child. Off by default; manual Audit does not depend on it.
     pub default_enabled: bool,
+    /// Whether that automatic review may verify a Fix turn's targets: delete
+    /// a target it proves fixed, or reopen one that is still present. Off by
+    /// default and inert while `default_enabled` is off.
+    #[serde(default)]
+    pub verify_fixes_enabled: bool,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -126,6 +131,7 @@ impl Default for ConnectionReviewSettings {
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
             default_enabled: false,
+            verify_fixes_enabled: false,
             updated_at: 0,
         }
     }
@@ -144,6 +150,7 @@ impl ConnectionReviewSettings {
             format_retries: self.format_retries,
             output_language: self.output_language,
             default_enabled: self.default_enabled,
+            verify_fixes_enabled: self.verify_fixes_enabled,
             configured: self.model.is_some(),
             updated_at: self.updated_at,
         }
@@ -160,6 +167,8 @@ pub struct ReviewSettingsView {
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
     pub default_enabled: bool,
+    /// Whether automatic review may verify a Fix turn's target findings.
+    pub verify_fixes_enabled: bool,
     pub configured: bool,
     pub updated_at: i64,
 }
@@ -175,6 +184,7 @@ pub struct ReviewSettingsUpdate {
     pub format_retries: Option<u64>,
     pub output_language: Option<ReviewOutputLanguage>,
     pub default_enabled: Option<bool>,
+    pub verify_fixes_enabled: Option<bool>,
 }
 
 /// One session's review overrides (#53).
@@ -297,6 +307,9 @@ pub fn update_connection_settings(
     }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;
+    }
+    if let Some(verify_fixes_enabled) = update.verify_fixes_enabled {
+        settings.verify_fixes_enabled = verify_fixes_enabled;
     }
     settings.schema_version = REVIEW_SETTINGS_SCHEMA_VERSION;
     settings.updated_at = now_ms();

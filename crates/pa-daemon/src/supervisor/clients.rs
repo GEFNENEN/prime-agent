@@ -670,6 +670,7 @@ impl Supervisor {
                 format_retries,
                 output_language,
                 default_enabled,
+                verify_fixes_enabled,
                 ..
             } => {
                 let parsed = match model {
@@ -689,6 +690,7 @@ impl Supervisor {
                             format_retries: *format_retries,
                             output_language: *output_language,
                             default_enabled: *default_enabled,
+                            verify_fixes_enabled: *verify_fixes_enabled,
                         };
                         match crate::review::update_connection_settings(
                             &self.options.agent_dir,

@@ -1124,6 +1124,9 @@ pub enum DaemonCommand {
         output_language: Option<ReviewOutputLanguage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
+        /// Whether automatic review may verify a Fix turn's target findings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_fixes_enabled: Option<bool>,
         #[serde(flatten)]
         rest: JsonMap,
     },
