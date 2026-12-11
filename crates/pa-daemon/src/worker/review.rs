@@ -2,10 +2,11 @@
 //! turn, the automatic last-turn review, and the observation probes.
 //!
 //! The ledger is the only review store. There is no old run/chain scheduler,
-//! no reviewer-advice delivery, no auto-continue, and no per-session review
-//! override. A manual Audit and the automatic last-turn review both commit
-//! through the ledger; a batch-Fix turn is an ordinary host turn whose marker
-//! row lists its targets.
+//! no reviewer-advice delivery, and no auto-continue. Each session stores its
+//! automatic review and Fix-verification overrides in its ledger (#79). A
+//! manual Audit and the automatic last-turn review both commit through the
+//! ledger; a batch-Fix turn is an ordinary host turn whose marker row lists
+//! its targets.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
