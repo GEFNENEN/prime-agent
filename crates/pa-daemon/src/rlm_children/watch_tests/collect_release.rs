@@ -101,6 +101,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("spawn first child");
@@ -114,6 +115,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("spawn second child");

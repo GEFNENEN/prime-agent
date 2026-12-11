@@ -183,6 +183,10 @@ pub struct AgentSessionEngine {
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
+    /// An explicit request output cap for this session (the hidden review
+    /// child's connection-level budget). `None` keeps each model's own
+    /// advertised budget.
+    request_max_tokens: std::sync::RwLock<Option<u64>>,
     /// The restored-from-session decision, scoped to the file it was computed
     /// for: a revived session's saved model (or the fallback message); an
     /// explicit flag wins.

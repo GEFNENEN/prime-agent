@@ -78,6 +78,25 @@ impl Worker {
                 );
             }
         };
+        // A hidden review child carries the connection's explicit output
+        // budget; `0` means no explicit cap, so the model's own budget stays.
+        let max_output_tokens = match payload.get("maxOutputTokens") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(tokens) => Some(tokens),
+                None => {
+                    return response_failure(
+                        None,
+                        "create",
+                        "Invalid maxOutputTokens: expected a non-negative integer",
+                        None,
+                    );
+                }
+            },
+        };
+        if let Some(agent_engine) = &self.agent_engine {
+            agent_engine.set_request_max_tokens(max_output_tokens);
+        }
         self.engine.configure_create_model(EngineModelSelection {
             provider: payload
                 .get("provider")

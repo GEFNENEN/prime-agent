@@ -10,8 +10,10 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use pa_types::daemon::DaemonReviewDecision;
 
@@ -28,8 +30,8 @@ use crate::review::ledger::{
     AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
 };
 use crate::review::{
-    current_workspace_fingerprint, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus,
-    ReviewObservation,
+    current_workspace_fingerprint, ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner,
+    ReviewChildStatus, ReviewObservation,
 };
 
 /// The custom row kind of a batch-Fix host turn. It marks the turn's targets;
@@ -52,6 +54,45 @@ pub(crate) fn is_reserved_review_custom_type(row: &Value) -> bool {
 #[must_use]
 pub(crate) fn review_message_intake_error() -> String {
     "Review rows are daemon-authored; custom rows cannot claim their kind.".to_string()
+}
+
+/// Run one review child, respawning it with a format-repair notice while a
+/// completed answer fails proposal parsing and retries remain. The whole
+/// attempt chain shares the request's original wall-clock deadline.
+async fn run_review_child(
+    runner: &ReviewChildRunner,
+    mut request: ReviewChildRequest,
+    cancel: &CancellationToken,
+) -> anyhow::Result<ReviewChildOutcome> {
+    let deadline = Instant::now() + request.timeout;
+    let format_retries = request.format_retries;
+    let mut repairs = 0u64;
+    loop {
+        let outcome = runner.run(request.clone(), cancel.clone()).await?;
+        if outcome.status != ReviewChildStatus::Completed {
+            return Ok(outcome);
+        }
+        let Some(answer) = outcome.answer.as_deref() else {
+            return Ok(outcome);
+        };
+        let Err(reason) = parse_proposal(answer) else {
+            return Ok(outcome);
+        };
+        if repairs >= format_retries {
+            return Ok(outcome);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(outcome);
+        }
+        repairs += 1;
+        request.timeout = remaining;
+        request.context.push_str(&format!(
+            "\n\n<format_repair>\nYour previous final answer was rejected: {reason}\n\
+             Reply with exactly one JSON object matching the output protocol; \
+             no prose and no markdown fence.\n</format_repair>"
+        ));
+    }
 }
 
 impl Worker {
@@ -292,7 +333,11 @@ impl Worker {
                 request.model = start.model_selector();
                 request.thinking = start.thinking();
                 request.cwd = Some(cwd.clone());
-                let outcome = match runner.run(request, start.cancel.clone()).await {
+                request.max_output_tokens = (start.settings.max_output_tokens > 0)
+                    .then_some(start.settings.max_output_tokens);
+                request.format_retries = start.settings.format_retries;
+                request.output_language = start.settings.output_language;
+                let outcome = match run_review_child(&runner, request, &start.cancel).await {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         failure = Some((
@@ -813,6 +858,10 @@ async fn run_automatic_review(
     request.model = start.model_selector();
     request.thinking = start.thinking();
     request.cwd = Some(cwd);
+    request.max_output_tokens =
+        (start.settings.max_output_tokens > 0).then_some(start.settings.max_output_tokens);
+    request.format_retries = start.settings.format_retries;
+    request.output_language = start.settings.output_language;
     let runner = ReviewChildRunner::new(children);
     let mut result = LedgerAuditResult {
         trigger: LedgerAuditTrigger::Automatic,
@@ -825,7 +874,7 @@ async fn run_automatic_review(
         error: None,
         operations: 0,
     };
-    match runner.run(request, start.cancel.clone()).await {
+    match run_review_child(&runner, request, &start.cancel).await {
         Err(error) => {
             result.error = Some(format!("the automatic review child could not run: {error}"));
         }

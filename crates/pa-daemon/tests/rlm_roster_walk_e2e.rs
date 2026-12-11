@@ -502,6 +502,7 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("spawn child");

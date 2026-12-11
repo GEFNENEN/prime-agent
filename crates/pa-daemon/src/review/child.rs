@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
+use pa_types::daemon::ReviewOutputLanguage;
 
-use super::limits::REVIEW_DEFAULT_TIMEOUT_SECONDS;
+use super::limits::{REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_DEFAULT_TIMEOUT_SECONDS};
 use crate::rlm_children::SupervisorChildSessions;
 
 /// One review child's start request.
@@ -29,8 +30,9 @@ pub struct ReviewChildRequest {
     /// child must follow).
     pub prompt: String,
     /// Caller-supplied context (the changed files, diff, issue text, or a
-    /// previous round's notes). Appended after the prompt, separated by a
-    /// blank line; empty context leaves the prompt unchanged.
+    /// previous round's notes). Appended after the prompt and the
+    /// output-language notice, separated by a blank line; empty context adds
+    /// no transcript text.
     pub context: String,
     /// Model selector; the parent's model when absent.
     pub model: Option<String>,
@@ -41,6 +43,15 @@ pub struct ReviewChildRequest {
     /// The whole run's budget. On expiry the child and its tool process
     /// tree are killed.
     pub timeout: Duration,
+    /// The explicit output cap in tokens. `None` (and `0`) keeps the
+    /// model's own advertised budget.
+    pub max_output_tokens: Option<u64>,
+    /// Automatic format-repair attempts after a completed reply fails the
+    /// proposal parser; `0` disables them.
+    pub format_retries: u64,
+    /// The language for human-readable review prose. Protocol tokens, keys,
+    /// paths, and quoted evidence never follow it.
+    pub output_language: ReviewOutputLanguage,
 }
 
 impl ReviewChildRequest {
@@ -54,6 +65,9 @@ impl ReviewChildRequest {
             thinking: None,
             cwd: None,
             timeout: Duration::from_secs(REVIEW_DEFAULT_TIMEOUT_SECONDS),
+            max_output_tokens: None,
+            format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
+            output_language: ReviewOutputLanguage::Auto,
         }
     }
 
@@ -64,16 +78,42 @@ impl ReviewChildRequest {
         self
     }
 
-    /// The task text the child receives: the prompt, then the context.
+    /// The task text the child receives: the prompt, the output-language
+    /// notice, then the context.
     fn task(&self) -> String {
-        let context = self.context.as_str();
-        if context.trim().is_empty() {
-            self.prompt.clone()
-        } else {
-            let prompt = self.prompt.trim_end();
-            format!("{prompt}\n\n{context}")
+        let language = output_language_notice(self.output_language);
+        let mut task = format!(
+            "{}\n\n<review_output_language>\n{language}\n</review_output_language>",
+            self.prompt.trim_end()
+        );
+        let context = self.context.trim();
+        if !context.is_empty() {
+            task.push_str("\n\n");
+            task.push_str(context);
         }
+        task
     }
+}
+
+/// The per-run human-language instruction. Protocol tokens, finding keys,
+/// paths, code, and quoted evidence never follow this setting.
+fn output_language_notice(language: ReviewOutputLanguage) -> String {
+    let target = match language {
+        ReviewOutputLanguage::Auto => {
+            "the language of the most recent human user message in the \
+             transcript window (not agent or tool text); if that message is mixed or unclear, \
+             use English"
+        }
+        ReviewOutputLanguage::English => "English",
+        ReviewOutputLanguage::SimplifiedChinese => "Simplified Chinese",
+    };
+    format!(
+        "Write the human-readable values of the top-level summary, each finding's \
+         summary and details, and missingEvidence in {target}. Keep JSON keys, \
+         action/verdict/severity values, finding key slugs, paths, line numbers, \
+         and quoted evidence unchanged; do not translate code or quoted text. \
+         Keep finding keys stable ASCII kebab-case across languages."
+    )
 }
 
 /// How one review child run ended.
@@ -154,6 +194,7 @@ impl ReviewChildRunner {
                 cwd: request.cwd,
                 spawned_by_request_id: None,
                 factory: None,
+                max_output_tokens: request.max_output_tokens,
             })
             .await?;
         let child_id = handle.rlm_child_id;

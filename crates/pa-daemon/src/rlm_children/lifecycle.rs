@@ -79,6 +79,9 @@ impl SupervisorChildSessionsInner {
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
+        // The child session's explicit output cap in tokens; `None` keeps
+        // the model's own advertised budget.
+        max_output_tokens: Option<u64>,
         // The parent's in-flight turn request the child anchors to (TS
         // `spawnedByRequestId` rides the child's session options, never
         // the runtime metadata).
@@ -108,6 +111,9 @@ impl SupervisorChildSessionsInner {
         }
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
+        }
+        if let Some(max_output_tokens) = max_output_tokens {
+            config["maxOutputTokens"] = json!(max_output_tokens);
         }
         // A review child is hidden from the family graph: no parent binding
         // would let `agent_observe`/`agent_message` classify it as a child
@@ -203,6 +209,7 @@ impl SupervisorChildSessionsInner {
                 RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,
+                /*max_output_tokens*/ None,
                 /*spawned_by_request_id*/ None,
                 runtime_metadata,
                 identity,

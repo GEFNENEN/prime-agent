@@ -165,6 +165,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
         factory: None,
+        max_output_tokens: None,
     }
 }
 

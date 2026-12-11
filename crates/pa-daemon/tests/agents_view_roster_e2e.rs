@@ -420,6 +420,7 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("spawn child");

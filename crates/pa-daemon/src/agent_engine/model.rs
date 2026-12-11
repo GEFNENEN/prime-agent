@@ -322,6 +322,17 @@ impl AgentSessionEngine {
             .shown = Some(warning);
     }
 
+    /// Pin every request this session makes to an explicit output cap.
+    /// `None` (and `0`) restores the model's own advertised budget. The
+    /// hidden review child receives the connection's review output budget
+    /// through its create config.
+    pub(crate) fn set_request_max_tokens(&self, max_tokens: Option<u64>) {
+        *self
+            .request_max_tokens
+            .write()
+            .expect("request max tokens lock") = max_tokens.filter(|tokens| *tokens > 0);
+    }
+
     /// Test seam: a scripted faux provider (same script contract as pa-cli's
     /// print runtime) drives the engine without the network. The provider
     /// registers once per engine: its queued responses then span the whole

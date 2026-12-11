@@ -493,6 +493,7 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor")
@@ -526,6 +527,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            max_output_tokens: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -592,6 +594,7 @@ async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            max_output_tokens: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -653,6 +656,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            max_output_tokens: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -740,6 +744,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            max_output_tokens: None,
         })
         .await
         .expect("spawn factory child");
@@ -776,6 +781,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            max_output_tokens: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -1380,6 +1386,7 @@ async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Subagent,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect_err("the ordinary spawn must refuse at the limit");
@@ -1426,6 +1433,7 @@ async fn a_refinement_child_refuses_every_spawn() {
                 spawned_by_request_id: None,
                 kind,
                 factory: None,
+                max_output_tokens: None,
             })
             .await
             .expect_err("a refinement child's spawn must refuse");
@@ -1887,6 +1895,7 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
             cwd: Some(child_cwd.to_string_lossy().to_string()),
             spawned_by_request_id: None,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("the decision spawn resolves through the child cwd");
@@ -2122,6 +2131,7 @@ async fn spawn_refine_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandl
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Refine,
             factory: None,
+            max_output_tokens: None,
         })
         .await
         .expect("the refinement child spawn must succeed against the fake supervisor");

@@ -173,6 +173,7 @@ impl AgentSessionEngine {
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
             selection: std::sync::RwLock::new(selection.clone()),
+            request_max_tokens: std::sync::RwLock::new(None),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
             startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
@@ -1084,8 +1085,28 @@ impl AgentSessionEngine {
     }
 
     async fn build_session(&self, model: &Model) -> anyhow::Result<CoreSessionEngine> {
-        let agent_model =
-            json_round_trip(model).ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
+        // A session-scoped output cap becomes the model's explicit max: the
+        // request builder then sends this value for every turn instead of the
+        // catalog budget, and the provider target carries the same capped
+        // model. The hidden review child is its only source today.
+        let mut effective_model = model.clone();
+        if let Some(max_tokens) = *self
+            .request_max_tokens
+            .read()
+            .expect("request max tokens lock")
+        {
+            // Never raise a model's own ceiling: a provider rejects a request
+            // above its advertised max. A model with no ceiling takes the
+            // configured budget unchanged.
+            effective_model.max_tokens = if effective_model.max_tokens == 0 {
+                max_tokens
+            } else {
+                max_tokens.min(effective_model.max_tokens)
+            };
+            effective_model.max_tokens_explicit = true;
+        }
+        let agent_model: pa_agent::types::Model = json_round_trip(&effective_model)
+            .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
         // The live queue-delivery modes: read under a scoped lock (a std
         // guard must never ride the awaits below).
         let (steering_mode, follow_up_mode) = {
@@ -1160,7 +1181,7 @@ impl AgentSessionEngine {
             *target = Some(ProviderTarget {
                 service_tier: *self.service_tier.read().expect("service tier lock"),
                 api_key: None,
-                model: model.clone(),
+                model: effective_model.clone(),
                 headers: None,
             });
         }

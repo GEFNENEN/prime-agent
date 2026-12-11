@@ -143,6 +143,7 @@ impl AgentSessionEngine {
                 cwd: None,
                 spawned_by_request_id: None,
                 factory: None,
+                max_output_tokens: None,
             })
             .await
             .context("the refinement child spawn failed")?;

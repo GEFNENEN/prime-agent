@@ -194,6 +194,10 @@ pub struct RlmSpawnRequest {
     /// The factory run that spawned the child; the daemon records it on
     /// the child's ledger spawn edge.
     pub factory: Option<RlmFactoryTag>,
+    /// The child session's explicit output cap in tokens; `None` keeps the
+    /// model's own advertised budget. The review runner sets the connection's
+    /// review output budget here.
+    pub max_output_tokens: Option<u64>,
 }
 
 /// The factory executor's run tag on a spawned child (`rlm.spawn`'s
@@ -818,6 +822,9 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         cwd,
         spawned_by_request_id: None,
         factory,
+        // `rlm.spawn` exposes no output-budget kwarg: the internal review
+        // runner sets the connection's review budget through the host API.
+        max_output_tokens: None,
     })
 }
 
