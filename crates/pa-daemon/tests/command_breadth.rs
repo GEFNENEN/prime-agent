@@ -254,6 +254,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         "review_fix_in_new_turn",
         r#"{"type": "review_fix_in_new_turn", "activeSessionId": "sess", "findingIds": ["f1"]}"#,
     ),
+    (
+        "review_update_session",
+        r#"{"type": "review_update_session", "activeSessionId": "sess", "enableOverride": "inherit", "verifyOverride": "off"}"#,
+    ),
     ("review_get_settings", r#"{"type": "review_get_settings"}"#),
     (
         "review_update_settings",

@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use pa_types::daemon::DaemonReviewDecision;
+use pa_types::daemon::{DaemonReviewDecision, DaemonReviewOverride};
 
 use super::turn::TurnRunner;
 use super::{
@@ -54,6 +54,20 @@ pub(crate) fn is_reserved_review_custom_type(row: &Value) -> bool {
 #[must_use]
 pub(crate) fn review_message_intake_error() -> String {
     "Review rows are daemon-authored; custom rows cannot claim their kind.".to_string()
+}
+
+/// Parse one optional override field: absent or null keeps the stored value;
+/// otherwise it must be `inherit`, `on`, or `off`.
+fn parse_override_value(
+    payload: &Value,
+    field: &str,
+) -> Result<Option<DaemonReviewOverride>, String> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| format!("{field} must be inherit, on, or off")),
+    }
 }
 
 /// Run one review child, respawning it with a format-repair notice while a
@@ -173,6 +187,60 @@ impl Worker {
         };
         let snapshot = self.ledger.snapshot(Path::new(&cwd), &fingerprint);
         response_success(None, "review_get_state", Some(json!({ "state": snapshot })))
+    }
+
+    /// `review_update_session`: persist this session's automatic-review and
+    /// Fix-verification overrides. An absent or null field keeps the stored
+    /// value; a change bumps the ledger revision and notifies clients. The
+    /// full snapshot comes back so the panel updates in one round trip.
+    pub(crate) async fn handle_review_update_session(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_update_session") {
+            return response;
+        }
+        let enable = match parse_override_value(payload, "enableOverride") {
+            Ok(value) => value,
+            Err(error) => {
+                return response_failure(None, "review_update_session", &error, None)
+            }
+        };
+        let verify = match parse_override_value(payload, "verifyOverride") {
+            Ok(value) => value,
+            Err(error) => {
+                return response_failure(None, "review_update_session", &error, None)
+            }
+        };
+        let changed = match self.ledger.update_session_overrides(enable, verify) {
+            Ok(changed) => changed,
+            Err(error) => {
+                return response_failure(None, "review_update_session", &error.reason(), None)
+            }
+        };
+        let cwd = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cwd
+            .clone();
+        let fingerprint = if cwd.is_empty() {
+            String::new()
+        } else {
+            current_workspace_fingerprint(Path::new(&cwd)).await
+        };
+        let snapshot = self.ledger.snapshot(Path::new(&cwd), &fingerprint);
+        if changed {
+            emit_ledger_state_changed(
+                &self.core,
+                &self.events,
+                &snapshot.session_id,
+                snapshot.revision,
+                snapshot.generation,
+            );
+        }
+        response_success(
+            None,
+            "review_update_session",
+            Some(json!({ "state": snapshot })),
+        )
     }
 
     /// `review_audit_now`: audit a free non-negative window. `0` means the

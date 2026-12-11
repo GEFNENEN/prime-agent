@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pa_types::daemon::DaemonReviewOverride;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -464,23 +465,43 @@ impl LedgerRuntime {
             })
     }
 
-    /// Whether the automatic-review switch is on and a reviewer model is
-    /// configured. The automatic trigger checks this before reading the
-    /// transcript; a corrupt settings file reads as off.
+    /// The session-effective automatic-review switch: a fixed `on`/`off`
+    /// override, or the live connection default while inherited. Also
+    /// requires a reviewer model. The automatic trigger checks this before
+    /// reading the transcript; a corrupt settings or ledger file reads as off.
     #[must_use]
     pub fn automatic_review_ready(&self) -> bool {
-        read_connection_settings(&self.agent_dir)
-            .is_ok_and(|settings| settings.default_enabled && settings.model.is_some())
+        let Ok(settings) = read_connection_settings(&self.agent_dir) else {
+            return false;
+        };
+        if settings.model.is_none() {
+            return false;
+        }
+        let Ok(binding) = self.binding() else {
+            return false;
+        };
+        LedgerStore::new(&binding.artifact_dir, &binding.session_id)
+            .load()
+            .is_ok_and(|ledger| ledger.effective_review_enabled(&settings))
     }
 
-    /// Whether the automatic review of a Fix turn may verify its targets. The
-    /// separate switch requires automatic review and a reviewer model; a
-    /// corrupt settings file reads as off.
+    /// Whether the session-effective automatic Fix verification may run. The
+    /// separate switch requires effective automatic review and a reviewer
+    /// model; a corrupt settings or ledger file reads as off.
     #[must_use]
     pub fn fix_verification_ready(&self) -> bool {
-        read_connection_settings(&self.agent_dir).is_ok_and(|settings| {
-            settings.default_enabled && settings.verify_fixes_enabled && settings.model.is_some()
-        })
+        let Ok(settings) = read_connection_settings(&self.agent_dir) else {
+            return false;
+        };
+        if settings.model.is_none() {
+            return false;
+        }
+        let Ok(binding) = self.binding() else {
+            return false;
+        };
+        LedgerStore::new(&binding.artifact_dir, &binding.session_id)
+            .load()
+            .is_ok_and(|ledger| ledger.effective_verify_enabled(&settings))
     }
 
     /// The first unavailable reason, if review cannot run.
@@ -544,6 +565,46 @@ impl LedgerRuntime {
             .map_err(|error| LedgerActionError::Unavailable(error.reason()))
     }
 
+    /// Persist one or both automatic-switch overrides on this session's
+    /// ledger. An absent value keeps the stored override. Returns whether
+    /// anything changed; a change bumps the revision so clients refetch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerAuditError`] when the session is unbound or the ledger
+    /// cannot be read or written.
+    pub fn update_session_overrides(
+        &self,
+        enable: Option<DaemonReviewOverride>,
+        verify: Option<DaemonReviewOverride>,
+    ) -> Result<bool, LedgerAuditError> {
+        let store = self
+            .ledger_store()
+            .map_err(|_| LedgerAuditError::NotBound)?;
+        store
+            .update(|ledger| {
+                let mut changed = false;
+                if let Some(value) = enable {
+                    if ledger.enable_override != value {
+                        ledger.enable_override = value;
+                        changed = true;
+                    }
+                }
+                if let Some(value) = verify {
+                    if ledger.verify_override != value {
+                        ledger.verify_override = value;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    ledger.revision = ledger.revision.saturating_add(1);
+                    ledger.updated_at = now_ms();
+                }
+                Ok(changed)
+            })
+            .map_err(|error| LedgerAuditError::Unavailable(error.reason()))
+    }
+
     fn binding(&self) -> Result<ReviewBinding, String> {
         lock(&self.state)
             .binding
@@ -592,9 +653,6 @@ impl LedgerRuntime {
         let binding = self.binding().map_err(LedgerAuditError::Unavailable)?;
         let settings =
             read_connection_settings(&self.agent_dir).map_err(LedgerAuditError::Unavailable)?;
-        if trigger == LedgerAuditTrigger::Automatic && !settings.default_enabled {
-            return Err(LedgerAuditError::Disabled);
-        }
         if settings.model.is_none() {
             return Err(LedgerAuditError::Unavailable(
                 "select a reviewer model in Settings".to_string(),
@@ -604,6 +662,11 @@ impl LedgerRuntime {
         let ledger = store
             .load()
             .map_err(|error| LedgerAuditError::Unavailable(error.reason()))?;
+        if trigger == LedgerAuditTrigger::Automatic
+            && !ledger.effective_review_enabled(&settings)
+        {
+            return Err(LedgerAuditError::Disabled);
+        }
         let mut state = lock(&self.state);
         if state.active.is_some() {
             return Err(LedgerAuditError::Busy);
@@ -705,6 +768,8 @@ impl LedgerRuntime {
                 )
             }
         };
+        let effective_review_enabled = ledger.effective_review_enabled(&settings);
+        let effective_verify_enabled = ledger.effective_verify_enabled(&settings);
         let state = lock(&self.state);
         let active = state.active.as_ref().map(|active| LedgerActiveAudit {
             trigger: active.trigger.wire_name().to_string(),
@@ -730,6 +795,10 @@ impl LedgerRuntime {
             session_id: ledger.session_id.clone(),
             updated_at: ledger.updated_at,
             workspace_fingerprint: ledger.workspace_fingerprint.clone(),
+            enable_override: ledger.enable_override,
+            verify_override: ledger.verify_override,
+            effective_review_enabled,
+            effective_verify_enabled,
             findings: ledger
                 .findings
                 .iter()

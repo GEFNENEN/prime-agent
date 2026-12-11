@@ -145,6 +145,18 @@ pub enum DaemonReviewDecision {
     WontFix,
 }
 
+/// One session's automatic-review switch override (#79): follow the current
+/// connection default, or fix the switch on or off for this session. `On` and
+/// `Off` ignore later changes to the connection default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonReviewOverride {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
 /// One connection-level reviewer model selection (#52): an explicit provider
 /// and model id plus an optional reasoning level. Absent means the reviewer
 /// has no configured model, which makes a run `unavailable`, never `pass`.
@@ -1045,6 +1057,21 @@ pub enum DaemonCommand {
         id: Option<String>,
         active_session_id: String,
         finding_ids: Vec<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Update one session's two automatic-review switch overrides. Absent
+    /// fields keep the stored value. Session-scoped: each session persists
+    /// inherit, on, or off independently for automatic review and automatic
+    /// Fix verification.
+    ReviewUpdateSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enable_override: Option<DaemonReviewOverride>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_override: Option<DaemonReviewOverride>,
         #[serde(flatten)]
         rest: JsonMap,
     },

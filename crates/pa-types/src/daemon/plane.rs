@@ -59,6 +59,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "review_audit_now"
         | "review_decide"
         | "review_fix_in_new_turn"
+        | "review_update_session"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"

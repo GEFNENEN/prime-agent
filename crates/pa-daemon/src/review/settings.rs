@@ -3,11 +3,12 @@
 //! the two automatic switches.
 //!
 //! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
-//! to every session on that connection. There are no per-session review
-//! overrides and no auto-continue opt-in. The file is an owner-only atomic
-//! write under a directory lock, and a corrupt or out-of-range file fails
-//! closed: review becomes unavailable, never a silent default that could run
-//! a reviewer the user did not choose.
+//! to every session on that connection. The two automatic switches are the
+//! defaults for sessions that inherit: each session can persist `inherit`,
+//! `on`, or `off` in its own ledger (#79). There is no auto-continue opt-in.
+//! The file is an owner-only atomic write under a directory lock, and a
+//! corrupt or out-of-range file fails closed: review becomes unavailable,
+//! never a silent default that could run a reviewer the user did not choose.
 
 use std::path::{Path, PathBuf};
 
@@ -90,12 +91,15 @@ pub struct ConnectionReviewSettings {
     /// session; `N` audits the last `N` turns.
     #[serde(default = "default_audit_window")]
     pub audit_window: u32,
-    /// Whether every completed agent turn starts one automatic last-turn
-    /// review child. Off by default; manual Audit does not depend on it.
+    /// The default for whether every completed agent turn starts one
+    /// automatic last-turn review child. Inherit sessions follow it live;
+    /// fixed sessions ignore it. Off by default; manual Audit does not
+    /// depend on it.
     pub default_enabled: bool,
-    /// Whether that automatic review may verify a Fix turn's targets: delete
-    /// a target it proves fixed, or reopen one that is still present. Off by
-    /// default and inert while `default_enabled` is off.
+    /// The default for whether that automatic review may verify a Fix turn's
+    /// targets: delete a target it proves fixed, or reopen one that is still
+    /// present. Inherit sessions follow it live, and it is inert while
+    /// session-effective automatic review is off.
     #[serde(default)]
     pub verify_fixes_enabled: bool,
     #[serde(default)]
@@ -150,8 +154,10 @@ pub struct ReviewSettingsView {
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
     pub audit_window: u32,
+    /// The connection default that inherit sessions follow live.
     pub default_enabled: bool,
-    /// Whether automatic review may verify a Fix turn's target findings.
+    /// The connection default for automatic Fix verification; inert while
+    /// session-effective automatic review is off.
     pub verify_fixes_enabled: bool,
     pub configured: bool,
     pub updated_at: i64,

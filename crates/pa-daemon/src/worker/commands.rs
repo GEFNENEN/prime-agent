@@ -94,6 +94,7 @@ impl Worker {
             "review_cancel" => self.handle_review_cancel(),
             "review_decide" => self.handle_review_decide(payload),
             "review_fix_in_new_turn" => self.handle_review_fix_in_new_turn(payload).await,
+            "review_update_session" => self.handle_review_update_session(payload).await,
             "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
             "get_session_context" => self.handle_get_session_context(),
             "get_system_prompt" => self.handle_get_system_prompt().await,

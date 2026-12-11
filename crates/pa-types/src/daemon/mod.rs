@@ -105,8 +105,9 @@ mod worker;
 
 pub use command::{
     CycleDirection, DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType,
-    DaemonCommandWire, DaemonReviewDecision, DaemonReviewModel, DaemonSessionLifecycle,
-    ForkPosition, PromptInput, ReviewOutputLanguage, StreamingBehavior, TranscriptPage,
+    DaemonCommandWire, DaemonReviewDecision, DaemonReviewModel, DaemonReviewOverride,
+    DaemonSessionLifecycle, ForkPosition, PromptInput, ReviewOutputLanguage, StreamingBehavior,
+    TranscriptPage,
     ACTIVITY_POLL_INTERVAL,
 };
 pub use outbound::{

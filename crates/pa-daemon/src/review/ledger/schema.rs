@@ -7,11 +7,12 @@
 
 use std::collections::HashSet;
 
+use pa_types::daemon::DaemonReviewOverride;
 use serde::{Deserialize, Serialize};
 
 use super::super::legacy::{LegacyFindingStatus, LegacyReviewState};
 use super::super::schema::{ReviewEvidence, ReviewEvidenceKind, ReviewSeverity};
-use super::super::settings::ReviewSettingsView;
+use super::super::settings::{ConnectionReviewSettings, ReviewSettingsView};
 
 /// The only ledger schema version this build reads and writes.
 pub const REVIEW_LEDGER_SCHEMA_VERSION: u32 = 2;
@@ -101,6 +102,13 @@ pub struct ReviewLedger {
     pub updated_at: i64,
     #[serde(default)]
     pub workspace_fingerprint: Option<String>,
+    /// This session's automatic-review switch override (#79). `inherit`
+    /// follows the connection default live; `on` and `off` are fixed.
+    #[serde(default)]
+    pub enable_override: DaemonReviewOverride,
+    /// This session's automatic Fix-verification switch override (#79).
+    #[serde(default)]
+    pub verify_override: DaemonReviewOverride,
     #[serde(default)]
     pub findings: Vec<LedgerFinding>,
 }
@@ -117,7 +125,36 @@ impl ReviewLedger {
             session_id: session_id.into(),
             updated_at: 0,
             workspace_fingerprint: None,
+            enable_override: DaemonReviewOverride::Inherit,
+            verify_override: DaemonReviewOverride::Inherit,
             findings: Vec::new(),
+        }
+    }
+
+    /// Whether automatic review is on for this session. An inherited switch
+    /// reads the connection default at call time, so a later global change
+    /// applies live; a fixed switch ignores it.
+    #[must_use]
+    pub fn effective_review_enabled(&self, settings: &ConnectionReviewSettings) -> bool {
+        match self.enable_override {
+            DaemonReviewOverride::Inherit => settings.default_enabled,
+            DaemonReviewOverride::On => true,
+            DaemonReviewOverride::Off => false,
+        }
+    }
+
+    /// Whether automatic Fix verification is on for this session. It is inert
+    /// whenever effective automatic review is off, even when the verify
+    /// switch itself is fixed on.
+    #[must_use]
+    pub fn effective_verify_enabled(&self, settings: &ConnectionReviewSettings) -> bool {
+        if !self.effective_review_enabled(settings) {
+            return false;
+        }
+        match self.verify_override {
+            DaemonReviewOverride::Inherit => settings.verify_fixes_enabled,
+            DaemonReviewOverride::On => true,
+            DaemonReviewOverride::Off => false,
         }
     }
 
@@ -198,6 +235,16 @@ pub struct LedgerSnapshot {
     pub updated_at: i64,
     #[serde(default)]
     pub workspace_fingerprint: Option<String>,
+    /// This session's automatic-review switch override.
+    pub enable_override: DaemonReviewOverride,
+    /// This session's automatic Fix-verification switch override.
+    pub verify_override: DaemonReviewOverride,
+    /// The resolved automatic-review switch: a fixed override, or the live
+    /// connection default while inherited.
+    pub effective_review_enabled: bool,
+    /// The resolved Fix-verification switch. Always false while effective
+    /// automatic review is off.
+    pub effective_verify_enabled: bool,
     pub findings: Vec<LedgerFindingView>,
     pub settings: ReviewSettingsView,
     /// The default window shown for a blank audit input.
@@ -225,6 +272,10 @@ impl LedgerSnapshot {
             session_id: session_id.to_string(),
             updated_at: 0,
             workspace_fingerprint: None,
+            enable_override: DaemonReviewOverride::Inherit,
+            verify_override: DaemonReviewOverride::Inherit,
+            effective_review_enabled: false,
+            effective_verify_enabled: false,
             findings: Vec::new(),
             settings,
             audit_window_default: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
@@ -420,6 +471,8 @@ pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger
         session_id: state.session_id.clone(),
         updated_at: now,
         workspace_fingerprint: state.workspace_fingerprint.clone(),
+        enable_override: DaemonReviewOverride::Inherit,
+        verify_override: DaemonReviewOverride::Inherit,
         findings,
     }
 }
