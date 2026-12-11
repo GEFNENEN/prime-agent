@@ -78,8 +78,8 @@ impl Worker {
                 );
             }
         };
-        // A hidden review child carries the connection's explicit output
-        // budget; `0` means no explicit cap, so the model's own budget stays.
+        // A child spawn may pin an explicit output budget; absent keeps the
+        // model's own advertised budget.
         let max_output_tokens = match payload.get("maxOutputTokens") {
             None | Some(Value::Null) => None,
             Some(value) => match value.as_u64() {

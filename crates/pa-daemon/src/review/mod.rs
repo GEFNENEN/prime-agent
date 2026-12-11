@@ -21,10 +21,6 @@ mod settings;
 pub use binding::ReviewBinding;
 pub use child::{ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus};
 pub use evidence::current_workspace_fingerprint;
-pub use limits::{
-    REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS, REVIEW_MAX_TIMEOUT_SECONDS,
-    REVIEW_MIN_TIMEOUT_SECONDS,
-};
 pub use observation::ReviewObservation;
 pub use schema::{
     now_ms, ReviewEvidence, ReviewEvidenceKind, ReviewSeverity, REVIEWS_DIR_NAME,
@@ -32,7 +28,7 @@ pub use schema::{
 };
 pub use settings::{
     connection_settings_path, model_from_wire, read_connection_settings,
-    update_connection_settings, validate_timeout, ConnectionReviewSettings, ReviewModelSetting,
+    update_connection_settings, ConnectionReviewSettings, ReviewModelSetting,
     ReviewSettingsUpdate, ReviewSettingsView, REVIEW_SETTINGS_FILE_NAME,
     REVIEW_SETTINGS_SCHEMA_VERSION,
 };

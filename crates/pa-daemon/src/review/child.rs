@@ -13,14 +13,14 @@
 //! not read or write the review ledger, and it does not apply findings.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 
 use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
 use pa_types::daemon::ReviewOutputLanguage;
 
-use super::limits::{REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_DEFAULT_TIMEOUT_SECONDS};
+use super::limits::REVIEW_DEFAULT_FORMAT_RETRIES;
 use crate::rlm_children::SupervisorChildSessions;
 
 /// One review child's start request.
@@ -40,12 +40,6 @@ pub struct ReviewChildRequest {
     pub thinking: Option<String>,
     /// Working directory; resolved like every other child spawn.
     pub cwd: Option<String>,
-    /// The whole run's budget. On expiry the child and its tool process
-    /// tree are killed.
-    pub timeout: Duration,
-    /// The explicit output cap in tokens. `None` (and `0`) keeps the
-    /// model's own advertised budget.
-    pub max_output_tokens: Option<u64>,
     /// Automatic format-repair attempts after a completed reply fails the
     /// proposal parser; `0` disables them.
     pub format_retries: u64,
@@ -64,18 +58,9 @@ impl ReviewChildRequest {
             model: None,
             thinking: None,
             cwd: None,
-            timeout: Duration::from_secs(REVIEW_DEFAULT_TIMEOUT_SECONDS),
-            max_output_tokens: None,
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
         }
-    }
-
-    /// Replace the whole-run budget.
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
     }
 
     /// The task text the child receives: the prompt, the output-language
@@ -125,8 +110,6 @@ pub enum ReviewChildStatus {
     Failed,
     /// The caller cancelled the run.
     Cancelled,
-    /// The run's budget expired.
-    TimedOut,
 }
 
 /// One review child's captured result.
@@ -136,7 +119,7 @@ pub struct ReviewChildOutcome {
     /// The child's full final-assistant text (uncapped), when it produced
     /// one.
     pub answer: Option<String>,
-    /// Why the run failed, was cancelled, or timed out.
+    /// Why the run failed or was cancelled.
     pub error: Option<String>,
     /// Wall-clock duration from spawn to termination.
     pub duration_ms: u64,
@@ -160,14 +143,13 @@ impl ReviewChildRunner {
     ///
     /// Cancellation is cooperative: dropping a spawned `review` future
     /// leaves the child running, so the caller passes a token and the runner
-    /// aborts and kills the child on it. A timeout does the same at the
-    /// budget. The hidden child's worker is killed in both cases, which
-    /// closes its kernel and the tool process tree with it.
+    /// aborts and kills the child on it. The hidden child's worker is killed,
+    /// which closes its kernel and the tool process tree with it.
     ///
     /// # Errors
     ///
     /// Returns an error when the child cannot be spawned or its state cannot
-    /// be read. A review that fails, is cancelled, or times out is a
+    /// be read. A review that fails or is cancelled is a
     /// [`ReviewChildOutcome`], not an error.
     pub async fn run(
         &self,
@@ -194,7 +176,8 @@ impl ReviewChildRunner {
                 cwd: request.cwd,
                 spawned_by_request_id: None,
                 factory: None,
-                max_output_tokens: request.max_output_tokens,
+                // No parent override: the model's configured budget applies.
+                max_output_tokens: None,
             })
             .await?;
         let child_id = handle.rlm_child_id;
@@ -208,16 +191,10 @@ impl ReviewChildRunner {
             ));
         }
 
-        // The budget covers the whole run, spawn admission included.
-        let remaining = request.timeout.saturating_sub(started.elapsed());
-        let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-        let budget_ms = request.timeout.as_millis();
         let collected = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            result = self.children.collect(vec![child_id.clone()], timeout_ms, true) => {
-                Some(result)
-            }
+            result = self.children.collect_until_settled(child_id.clone()) => Some(result),
         };
 
         let Some(collected) = collected else {
@@ -243,9 +220,9 @@ impl ReviewChildRunner {
         if !result.settled {
             self.stop(&child_id).await;
             return Ok(outcome(
-                ReviewChildStatus::TimedOut,
+                ReviewChildStatus::Failed,
                 None,
-                Some(format!("review child timed out after {budget_ms} ms")),
+                Some("review child ended without settling".to_string()),
                 started,
             ));
         }

@@ -323,9 +323,7 @@ impl AgentSessionEngine {
     }
 
     /// Pin every request this session makes to an explicit output cap.
-    /// `None` (and `0`) restores the model's own advertised budget. The
-    /// hidden review child receives the connection's review output budget
-    /// through its create config.
+    /// `None` (and `0`) restores the model's own advertised budget.
     pub(crate) fn set_request_max_tokens(&self, max_tokens: Option<u64>) {
         *self
             .request_max_tokens

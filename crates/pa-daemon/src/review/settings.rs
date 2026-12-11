@@ -1,6 +1,7 @@
 //! Native review settings: the connection-level reviewer model, reasoning,
-//! timeout, output budget, format retries, output language, audit window, and
-//! the two automatic switches.
+//! format retries, output language, audit window, and the two automatic
+//! switches. Review runs inherit the model's own output budget and have no
+//! parent-imposed wall-clock timeout.
 //!
 //! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
 //! to every session on that connection. The two automatic switches are the
@@ -19,10 +20,7 @@ use pa_types::daemon::{DaemonReviewModel, ReviewOutputLanguage};
 use serde::{Deserialize, Serialize};
 
 use super::ledger::REVIEW_AUDIT_DEFAULT_WINDOW_TURNS;
-use super::limits::{
-    REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_DEFAULT_OUTPUT_TOKENS, REVIEW_DEFAULT_TIMEOUT_SECONDS,
-    REVIEW_MAX_FORMAT_RETRIES, REVIEW_MAX_TIMEOUT_SECONDS, REVIEW_MIN_TIMEOUT_SECONDS,
-};
+use super::limits::{REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_MAX_FORMAT_RETRIES};
 use super::schema::now_ms;
 
 /// The only connection-settings schema version this build reads.
@@ -30,10 +28,6 @@ pub const REVIEW_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 /// The connection-level reviewer settings file under the agent dir.
 pub const REVIEW_SETTINGS_FILE_NAME: &str = "review-settings.json";
-
-fn default_max_output_tokens() -> u64 {
-    REVIEW_DEFAULT_OUTPUT_TOKENS
-}
 
 fn default_format_retries() -> u64 {
     REVIEW_DEFAULT_FORMAT_RETRIES
@@ -76,10 +70,6 @@ pub struct ConnectionReviewSettings {
     pub schema_version: u32,
     #[serde(default)]
     pub model: Option<ReviewModelSetting>,
-    pub timeout_seconds: u64,
-    /// 0 disables the explicit output cap; other values are sent unchanged.
-    #[serde(default = "default_max_output_tokens")]
-    pub max_output_tokens: u64,
     /// Automatic format-repair attempts after a malformed reply; 0 disables.
     #[serde(default = "default_format_retries")]
     pub format_retries: u64,
@@ -111,8 +101,6 @@ impl Default for ConnectionReviewSettings {
         Self {
             schema_version: REVIEW_SETTINGS_SCHEMA_VERSION,
             model: None,
-            timeout_seconds: REVIEW_DEFAULT_TIMEOUT_SECONDS,
-            max_output_tokens: REVIEW_DEFAULT_OUTPUT_TOKENS,
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
             audit_window: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
@@ -131,8 +119,6 @@ impl ConnectionReviewSettings {
     pub fn view(&self) -> ReviewSettingsView {
         ReviewSettingsView {
             model: self.model.as_ref().map(ReviewModelSetting::to_wire),
-            timeout_seconds: self.timeout_seconds,
-            max_output_tokens: self.max_output_tokens,
             format_retries: self.format_retries,
             output_language: self.output_language,
             audit_window: self.audit_window,
@@ -149,8 +135,6 @@ impl ConnectionReviewSettings {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewSettingsView {
     pub model: Option<DaemonReviewModel>,
-    pub timeout_seconds: u64,
-    pub max_output_tokens: u64,
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
     pub audit_window: u32,
@@ -169,8 +153,6 @@ pub struct ReviewSettingsView {
 pub struct ReviewSettingsUpdate {
     #[allow(clippy::option_option)] // absent keeps, null clears, an object replaces
     pub model: Option<Option<ReviewModelSetting>>,
-    pub timeout_seconds: Option<u64>,
-    pub max_output_tokens: Option<u64>,
     pub format_retries: Option<u64>,
     pub output_language: Option<ReviewOutputLanguage>,
     pub audit_window: Option<u32>,
@@ -189,7 +171,7 @@ pub fn connection_settings_path(agent_dir: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Returns a human-readable reason when the file cannot be read or fails the
-/// schema, timeout-range, or model-shape checks.
+/// schema, format-retry-range, or model-shape checks.
 pub fn read_connection_settings(agent_dir: &Path) -> Result<ConnectionReviewSettings, String> {
     let path = connection_settings_path(agent_dir);
     let Some(bytes) = read_optional(&path)? else {
@@ -204,7 +186,6 @@ pub fn read_connection_settings(agent_dir: &Path) -> Result<ConnectionReviewSett
             settings.schema_version
         ));
     }
-    validate_timeout(settings.timeout_seconds)?;
     validate_format_retries(settings.format_retries)?;
     if let Some(model) = &settings.model {
         validate_model(model)?;
@@ -227,12 +208,6 @@ pub fn update_connection_settings(
     let mut settings = read_connection_settings(agent_dir)?;
     if let Some(model) = update.model {
         settings.model = model.map(|model| validate_model(&model)).transpose()?;
-    }
-    if let Some(timeout) = update.timeout_seconds {
-        settings.timeout_seconds = validate_timeout(timeout)?;
-    }
-    if let Some(max_output_tokens) = update.max_output_tokens {
-        settings.max_output_tokens = max_output_tokens;
     }
     if let Some(format_retries) = update.format_retries {
         settings.format_retries = validate_format_retries(format_retries)?;
@@ -305,21 +280,6 @@ pub fn model_from_wire(value: &serde_json::Value) -> Result<ReviewModelSetting, 
         id: id.to_string(),
         reasoning,
     })
-}
-
-/// The allowed timeout range check (#52: 60–900 seconds).
-///
-/// # Errors
-///
-/// Returns a human-readable reason when the value is outside the range.
-pub fn validate_timeout(seconds: u64) -> Result<u64, String> {
-    if !(REVIEW_MIN_TIMEOUT_SECONDS..=REVIEW_MAX_TIMEOUT_SECONDS).contains(&seconds) {
-        return Err(format!(
-            "review timeout must be between {REVIEW_MIN_TIMEOUT_SECONDS} and \
-             {REVIEW_MAX_TIMEOUT_SECONDS} seconds"
-        ));
-    }
-    Ok(seconds)
 }
 
 /// The allowed automatic format-repair range (0–5; 0 disables retries).

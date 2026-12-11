@@ -1075,10 +1075,9 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// The connection-level reviewer settings: model, reasoning, timeout,
-    /// output budget, format retries, prose language, audit window, and the
-    /// two automatic switches. Connection-scoped, so it carries no session
-    /// selector.
+    /// The connection-level reviewer settings: model, reasoning, format
+    /// retries, prose language, audit window, and the two automatic switches.
+    /// Connection-scoped, so it carries no session selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1099,10 +1098,6 @@ pub enum DaemonCommand {
             skip_serializing_if = "Option::is_none"
         )]
         model: Option<Option<Value>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        timeout_seconds: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_output_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format_retries: Option<u64>,
         /// Human-readable review prose language. Absent keeps the stored value.

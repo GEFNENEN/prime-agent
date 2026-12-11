@@ -261,7 +261,7 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     ("review_get_settings", r#"{"type": "review_get_settings"}"#),
     (
         "review_update_settings",
-        r#"{"type": "review_update_settings", "timeoutSeconds": 120, "defaultEnabled": true}"#,
+        r#"{"type": "review_update_settings", "defaultEnabled": true}"#,
     ),
     (
         "set_model",

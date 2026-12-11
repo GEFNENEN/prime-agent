@@ -199,7 +199,6 @@ pub enum LedgerAuditStatus {
     InvalidProposal,
     Failed,
     Cancelled,
-    TimedOut,
 }
 
 impl LedgerAuditStatus {
@@ -213,7 +212,6 @@ impl LedgerAuditStatus {
             Self::InvalidProposal => "invalid_proposal",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
         }
     }
 }

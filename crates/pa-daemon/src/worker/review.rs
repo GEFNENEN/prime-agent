@@ -11,7 +11,6 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -72,14 +71,12 @@ fn parse_override_value(
 }
 
 /// Run one review child, respawning it with a format-repair notice while a
-/// completed answer fails proposal parsing and retries remain. The whole
-/// attempt chain shares the request's original wall-clock deadline.
+/// completed answer fails proposal parsing and retries remain.
 async fn run_review_child(
     runner: &ReviewChildRunner,
     mut request: ReviewChildRequest,
     cancel: &CancellationToken,
 ) -> anyhow::Result<ReviewChildOutcome> {
-    let deadline = Instant::now() + request.timeout;
     let format_retries = request.format_retries;
     let mut repairs = 0u64;
     loop {
@@ -96,12 +93,7 @@ async fn run_review_child(
         if repairs >= format_retries {
             return Ok(outcome);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(outcome);
-        }
         repairs += 1;
-        request.timeout = remaining;
         request.context.push_str(&format!(
             "\n\n<format_repair>\nYour previous final answer was rejected: {reason}\n\
              Reply with exactly one JSON object matching the output protocol; \
@@ -395,15 +387,10 @@ impl Worker {
                     window,
                     &chunk,
                 );
-                let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context)
-                    .with_timeout(std::time::Duration::from_secs(
-                        start.settings.timeout_seconds.max(30),
-                    ));
+                let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context);
                 request.model = start.model_selector();
                 request.thinking = start.thinking();
                 request.cwd = Some(cwd.clone());
-                request.max_output_tokens = (start.settings.max_output_tokens > 0)
-                    .then_some(start.settings.max_output_tokens);
                 request.format_retries = start.settings.format_retries;
                 request.output_language = start.settings.output_language;
                 let outcome = match run_review_child(&runner, request, &start.cancel).await {
@@ -422,7 +409,6 @@ impl Worker {
                 if outcome.status != ReviewChildStatus::Completed {
                     let status = match outcome.status {
                         ReviewChildStatus::Cancelled => LedgerAuditStatus::Cancelled,
-                        ReviewChildStatus::TimedOut => LedgerAuditStatus::TimedOut,
                         ReviewChildStatus::Failed => LedgerAuditStatus::Failed,
                         ReviewChildStatus::Completed => {
                             unreachable!("completed children are handled above")
@@ -921,14 +907,10 @@ async fn run_automatic_review(
             ),
         ),
     };
-    let mut request = ReviewChildRequest::new(prompt, context).with_timeout(
-        std::time::Duration::from_secs(start.settings.timeout_seconds.max(30)),
-    );
+    let mut request = ReviewChildRequest::new(prompt, context);
     request.model = start.model_selector();
     request.thinking = start.thinking();
     request.cwd = Some(cwd);
-    request.max_output_tokens =
-        (start.settings.max_output_tokens > 0).then_some(start.settings.max_output_tokens);
     request.format_retries = start.settings.format_retries;
     request.output_language = start.settings.output_language;
     let runner = ReviewChildRunner::new(children);
@@ -1018,10 +1000,6 @@ async fn run_automatic_review(
             }
             ReviewChildStatus::Cancelled => {
                 result.status = LedgerAuditStatus::Cancelled;
-                result.error = outcome.error;
-            }
-            ReviewChildStatus::TimedOut => {
-                result.status = LedgerAuditStatus::TimedOut;
                 result.error = outcome.error;
             }
             ReviewChildStatus::Failed => {

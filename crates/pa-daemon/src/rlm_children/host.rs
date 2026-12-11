@@ -142,6 +142,50 @@ fn create_session_launch_env(
     env
 }
 
+impl SupervisorChildSessions {
+    /// Wait for one child to settle with no deadline and return its snapshot.
+    ///
+    /// Review runs use this instead of `collect`: the reviewer inherits the
+    /// model's own turn and output budget, so the parent must not impose a
+    /// wall-clock limit. Cancellation still tears the child down through the
+    /// caller's token.
+    pub(crate) async fn collect_until_settled(
+        &self,
+        target: String,
+    ) -> Result<Vec<RlmChildResult>> {
+        let this = Arc::clone(&self.inner);
+        let record = this.resolve_record(&target, "child").await?;
+        {
+            let mut record = record.lock().await;
+            if record.run.is_running()
+                && !record.retirement.closed_by_parent()
+                && !record.retirement.retiring()
+            {
+                record.run.apply(RunEvent::ReleasePrompt);
+            }
+        }
+        loop {
+            let notified = this.settle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !record.lock().await.run.is_running() {
+                break;
+            }
+            notified.await;
+        }
+        let board_counts = this.board_contributions().await;
+        let result = {
+            let record = record.lock().await;
+            let board_posts = board_counts
+                .as_ref()
+                .zip(record.session_id.as_deref())
+                .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0));
+            Self::collect_result(&record, board_posts)
+        };
+        Ok(vec![result])
+    }
+}
+
 impl RlmSubagentHost for SupervisorChildSessions {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);

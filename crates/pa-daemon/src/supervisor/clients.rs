@@ -665,8 +665,6 @@ impl Supervisor {
             }
             DaemonCommand::ReviewUpdateSettings {
                 model,
-                timeout_seconds,
-                max_output_tokens,
                 format_retries,
                 output_language,
                 audit_window,
@@ -686,8 +684,6 @@ impl Supervisor {
                     Ok(model) => {
                         let update = crate::review::ReviewSettingsUpdate {
                             model,
-                            timeout_seconds: *timeout_seconds,
-                            max_output_tokens: *max_output_tokens,
                             format_retries: *format_retries,
                             output_language: *output_language,
                             audit_window: *audit_window,

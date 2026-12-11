@@ -195,8 +195,8 @@ pub struct RlmSpawnRequest {
     /// the child's ledger spawn edge.
     pub factory: Option<RlmFactoryTag>,
     /// The child session's explicit output cap in tokens; `None` keeps the
-    /// model's own advertised budget. The review runner sets the connection's
-    /// review output budget here.
+    /// model's own advertised budget. Review passes `None` so the reviewer's
+    /// model configuration governs its output.
     pub max_output_tokens: Option<u64>,
 }
 
